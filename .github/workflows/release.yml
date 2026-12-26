@@ -63,7 +63,7 @@ jobs:
             bin_name: zeeml-cms
             out_name: zeeml-cms-linux-aarch64
           - platform: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             bin_name: zeeml-cms
             out_name: zeeml-cms-macos-arm64
