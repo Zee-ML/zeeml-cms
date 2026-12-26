@@ -1,0 +1,68 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ZeeML CMS Dual-Mode API",
+    "version": "0.2.0",
+    "description": "Canonical Phase 1 Dual-Mode REST + Headless + SSR + Media + Redirects + Templates contract."
+  },
+  "paths": {
+    "/api/v1/health": { "get": { "summary": "Server health, counts, auth & sidecar status" } },
+    "/api/v1/entries": {
+      "get": { "summary": "List entries or fetch single entry + HTML/Markdown/SEO audit (?slug=/...)" },
+      "post": { "summary": "Validate, save entry, create revision, return SEO audit" },
+      "delete": { "summary": "Delete non-root entry (?slug=/...)" }
+    },
+    "/api/v1/entries/rename": { "post": { "summary": "Safely move an entry slug and optionally auto-create a 301 redirect" } },
+    "/api/v1/system/backup": { "get": { "summary": "Export full portable JSON backup of entries, theme, layout, redirects, integrations, webhooks, and custom templates" } },
+    "/api/v1/revisions": { "get": { "summary": "List entry revisions (?slug=/...)" } },
+    "/api/v1/revisions/restore": { "post": { "summary": "Restore a previous revision by rev_id" } },
+    "/api/v1/redirects": {
+      "get": { "summary": "List 301/302/410 redirect rules" },
+      "post": { "summary": "Create or update a redirect rule" },
+      "delete": { "summary": "Delete a redirect rule (?from=/...)" }
+    },
+    "/api/v1/theme": {
+      "get": { "summary": "Get active ThemeTokens" },
+      "post": { "summary": "Save ThemeTokens" }
+    },
+    "/api/v1/layout": {
+      "get": { "summary": "Get global SiteLayout (brand, logo, favicon, header nav, footer links, custom CSS)" },
+      "post": { "summary": "Validate and save global SiteLayout" }
+    },
+    "/api/v1/templates": { "get": { "summary": "List built-in starter templates and saved custom templates" } },
+    "/api/v1/templates/custom": {
+      "post": { "summary": "Validate and save/import a reusable Custom Template (.json)" },
+      "delete": { "summary": "Delete a custom template (?id=...)" }
+    },
+    "/api/v1/templates/apply": { "post": { "summary": "Apply built-in or custom template theme + starter blocks to / or target_slug" } },
+    "/api/v1/media": {
+      "get": { "summary": "List uploaded media assets" },
+      "post": { "summary": "Upload base64 image with automatic width/height detection" },
+      "delete": { "summary": "Delete media asset (?id=...)" }
+    },
+    "/api/v1/preview": { "post": { "summary": "Server fallback for live HTML + Markdown + SEO Audit preview" } },
+    "/api/v1/seo/site-health": { "get": { "summary": "Site-wide SEO health, orphan pages, broken internal links, redirect chains & duplicate meta" } },
+    "/api/v1/seo/crawler-pulse": { "get": { "summary": "Verified vs. spoofed Search & AI crawler pulse, crawl budget waste & never-visited pages" } },
+    "/api/v1/seo/logs/ingest": { "post": { "summary": "Ingest Nginx/Cloudflare access logs or SDK telemetry batches (ZDR IP redaction)" } },
+    "/api/v1/seo/logs/prune": { "post": { "summary": "Prune raw crawler telemetry older than retention_days (default 90)" } },
+    "/api/v1/integrations": {
+      "get": { "summary": "Get validated SiteIntegrations (GA4, GTM, Plausible, Umami, Cloudflare, Clarity, Bing, IndexNow)" },
+      "post": { "summary": "Validate IDs and save SiteIntegrations" }
+    },
+    "/api/v1/webhooks": {
+      "get": { "summary": "List outbound webhook subscriptions" },
+      "post": { "summary": "Register SSRF-validated webhook subscription for Zapier/n8n/CI/Slack" },
+      "delete": { "summary": "Delete webhook subscription (?id=...)" }
+    },
+    "/api/v1/forms/submit": { "post": { "summary": "Public honeypot-guarded form submission endpoint for SSR & headless stacks" } },
+    "/api/v1/forms/submissions": {
+      "get": { "summary": "List stored form submissions (Admin/API)" },
+      "delete": { "summary": "Delete form submission (?id=...)" }
+    },
+    "/media/{id}": { "get": { "summary": "Serve uploaded media with immutable cache headers" } },
+    "/": { "get": { "summary": "Dual-Mode SSR HTML (with ETag/304) and /index.md twin" } },
+    "/sitemap.xml": { "get": { "summary": "XML sitemap of published entries" } },
+    "/rss.xml": { "get": { "summary": "RSS 2.0 feed of published entries" } },
+    "/llms.txt": { "get": { "summary": "AI-discovery manifest linking HTML and .md twins" } }
+  }
+}

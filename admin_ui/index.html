@@ -1,0 +1,926 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>ZeeML CMS — Dual-Mode Admin Studio</title>
+  <link rel="stylesheet" href="/admin/styles.css">
+</head>
+<body>
+  <header class="zcms-topbar">
+    <div class="zcms-brand">
+      <strong>ZeeML CMS</strong>
+      <span class="zcms-badge" id="zcms-engine-badge">Connecting...</span>
+      <span class="zcms-badge zcms-badge-subtle" id="zcms-wasm-badge">Preview: API</span>
+      <button type="button" class="zcms-badge zcms-badge-warn" id="zcms-auth-badge" title="Click for production security setup">Dev · Open</button>
+    </div>
+    <nav class="zcms-tabs" role="tablist" aria-label="Admin Sections">
+      <button type="button" class="zcms-tab is-active" data-tab="home">Home</button>
+      <button type="button" class="zcms-tab" data-tab="content">Content</button>
+      <button type="button" class="zcms-tab" data-tab="editor">Editor</button>
+      <button type="button" class="zcms-tab" data-tab="schemas">Content Types</button>
+      <button type="button" class="zcms-tab" data-tab="layout">Nav &amp; Footer</button>
+      <button type="button" class="zcms-tab" data-tab="site-health">Site Health</button>
+      <button type="button" class="zcms-tab" data-tab="crawler-pulse">Crawler Pulse</button>
+      <button type="button" class="zcms-tab" data-tab="templates">Templates</button>
+      <button type="button" class="zcms-tab" data-tab="theme">Theme</button>
+      <button type="button" class="zcms-tab" data-tab="media">Media</button>
+      <button type="button" class="zcms-tab" data-tab="redirects">Redirects</button>
+      <button type="button" class="zcms-tab" data-tab="integrations">Integrations</button>
+      <button type="button" class="zcms-tab" data-tab="security">Security &amp; Tokens</button>
+      <button type="button" class="zcms-tab" data-tab="headless">Headless API</button>
+    </nav>
+    <div class="zcms-top-actions zcms-btn-group">
+      <button type="button" id="zcms-backup-btn" class="zcms-btn zcms-btn-ghost" title="Download full site JSON backup">Backup .json</button>
+      <button type="button" id="zcms-quickstart-btn" class="zcms-btn zcms-btn-ghost">Quickstart ?</button>
+      <button type="button" id="zcms-signout-btn" class="zcms-btn zcms-btn-ghost is-hidden">Sign Out</button>
+      <a href="/" target="_blank" rel="noopener" class="zcms-btn zcms-btn-ghost">View Site ↗</a>
+    </div>
+  </header>
+
+  <!-- P0 FULL-SCREEN ADMIN LOGIN / FIRST-RUN SETUP OVERLAY -->
+  <div id="zcms-auth-overlay" class="zcms-auth-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="zcms-auth-title">
+    <div class="zcms-auth-card">
+      <div class="zcms-row-between" style="margin-bottom:.75rem">
+        <div>
+          <strong style="font-size:1.1rem">ZeeML CMS</strong>
+          <div class="zcms-muted" id="zcms-auth-subtitle">Sign in to manage your site</div>
+        </div>
+        <button type="button" id="zcms-auth-dismiss" class="zcms-btn zcms-btn-ghost is-hidden">Skip for Dev</button>
+      </div>
+      <h2 id="zcms-auth-title" style="margin-top:0">Sign In</h2>
+      <div id="zcms-auth-error" class="zcms-issue is-error is-hidden" style="margin-bottom:.75rem"></div>
+      <form id="zcms-auth-form" class="zcms-auth-form">
+        <label id="auth-name-wrap" class="is-hidden">Full Name <input id="auth-name" type="text" placeholder="Jane Doe" autocomplete="name"></label>
+        <label>Email Address <input id="auth-email" type="email" required placeholder="admin@example.com" autocomplete="username"></label>
+        <label>Password <input id="auth-password" type="password" required placeholder="••••••••" autocomplete="current-password"></label>
+        <p id="auth-policy-hint" class="zcms-muted is-hidden" style="margin:0;font-size:12px">Password policy: at least 8 characters, including 1 uppercase letter, 1 lowercase letter, and 1 number.</p>
+        <button type="submit" id="zcms-auth-submit" class="zcms-btn zcms-btn-primary" style="width:100%;padding:.6rem">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="zcms-toast" class="zcms-toast is-hidden" role="status" aria-live="polite"></div>
+
+  <dialog id="zcms-quickstart-modal" class="zcms-modal">
+    <div class="zcms-row-between">
+      <h2>ZeeML CMS — Developer Quickstart &amp; Security</h2>
+      <button type="button" id="zcms-quickstart-close" class="zcms-btn">Close</button>
+    </div>
+    <div class="zcms-modal-body">
+      <p class="zcms-muted">This single Rust binary runs in <strong>Dual Mode</strong>: it serves fast SSR HTML pages at <code>/&lt;slug&gt;</code>, Markdown twins at <code>/&lt;slug&gt;.md</code>, <code>/sitemap.xml</code>, <code>/rss.xml</code>, <code>/llms.txt</code>, and a Headless JSON API at <code>/api/v1/*</code>.</p>
+      <h3>Production Security (Before Deploying Publicly)</h3>
+      <pre class="zcms-code-box" style="max-height:130px">ZEEML_CMS_ENV=production
+ZEEML_CMS_API_TOKEN=replace-with-long-random-secret
+ZEEML_CMS_PORT=5090
+ZEEML_CMS_DATA_DIR=./data</pre>
+      <p class="zcms-muted">In production mode, write endpoints fail closed (HTTP 401) unless <code>ZEEML_CMS_API_TOKEN</code> is set and passed as <code>Authorization: Bearer &lt;token&gt;</code>. Cross-origin browser writes are automatically blocked (HTTP 403).</p>
+      <h3>Shortcuts &amp; Backups</h3>
+      <p class="zcms-muted">Press <strong>Ctrl+S</strong> (or <strong>Cmd+S</strong>) inside Editor to save immediately. Click <strong>Backup .json</strong> in the topbar anytime to export all entries, theme tokens, navigation, redirects, integrations, webhooks, and custom templates.</p>
+    </div>
+  </dialog>
+
+  <datalist id="zcms-collections-list"></datalist>
+
+  <!-- TAB 0: GUIDED HOME OVERVIEW & ONBOARDING CHECKLIST (P1) -->
+  <section id="tab-home" class="zcms-view zcms-container is-active">
+    <div class="zcms-row-between">
+      <div>
+        <h2 style="margin:0">Welcome to ZeeML CMS</h2>
+        <p class="zcms-muted" style="margin:.25rem 0 0">Dual-mode SSR &amp; Headless publishing studio. Track site health, setup progress, and jump straight into editing.</p>
+      </div>
+      <div class="zcms-btn-group">
+        <button type="button" class="zcms-btn zcms-btn-primary" data-jump-tab="editor">+ Open Editor</button>
+        <button type="button" class="zcms-btn" data-jump-tab="schemas">Content Types</button>
+      </div>
+    </div>
+    <div id="zcms-home-kpis" class="zcms-kpi-grid" style="margin-top:1rem"></div>
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Setup &amp; Launch Checklist</h3>
+          <span class="zcms-badge zcms-badge-subtle" id="zcms-checklist-progress">0 / 6 complete</span>
+        </div>
+        <ul id="zcms-home-checklist" class="zcms-list" style="margin-top:.75rem"></ul>
+      </div>
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Recent Entries</h3>
+          <button type="button" class="zcms-btn" data-jump-tab="editor">View All</button>
+        </div>
+        <ul id="zcms-home-recent" class="zcms-list" style="margin-top:.75rem"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: CONTENT MANAGER TABLE VIEW, FILTERS & BULK ACTIONS (P2) -->
+  <section id="tab-content" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2 style="margin:0">Content Manager</h2>
+        <p class="zcms-muted" style="margin:.25rem 0 0">Filter by collection, status, or locale, toggle table columns, paginate, and run bulk publish/archive/delete actions.</p>
+      </div>
+      <div class="zcms-btn-group">
+        <button type="button" id="cm-run-scheduler" class="zcms-btn">Run Scheduler Now</button>
+        <button type="button" id="cm-new-entry" class="zcms-btn zcms-btn-primary">+ New Entry</button>
+      </div>
+    </div>
+
+    <div class="zcms-card zcms-media-upload" style="margin-top:.85rem">
+      <input id="cm-search" type="search" placeholder="Search slug, title, or tag..." style="flex:1;min-width:180px" aria-label="Search content entries">
+      <select id="cm-col-filter" aria-label="Filter by collection"><option value="all">All Collections</option></select>
+      <select id="cm-status-filter" aria-label="Filter by status">
+        <option value="all">All Statuses</option>
+        <option value="published">Published</option>
+        <option value="draft">Draft</option>
+        <option value="archived">Archived</option>
+      </select>
+      <select id="cm-locale-filter" aria-label="Filter by locale"><option value="all">All Locales</option></select>
+      <select id="cm-sort" aria-label="Sort entries">
+        <option value="updated_desc">Updated (Newest)</option>
+        <option value="title_asc">Title (A–Z)</option>
+        <option value="slug_asc">Slug (A–Z)</option>
+      </select>
+      <select id="cm-page-size" aria-label="Rows per page">
+        <option value="10">10 / page</option>
+        <option value="25" selected>25 / page</option>
+        <option value="50">50 / page</option>
+      </select>
+    </div>
+
+    <div class="zcms-row-between" style="margin:.5rem 0">
+      <div class="zcms-btn-group" style="font-size:12px" id="cm-col-toggles">
+        <span class="zcms-muted">Columns:</span>
+        <label style="flex-direction:row;align-items:center;gap:.25rem"><input type="checkbox" data-cm-col="collection" checked> Collection</label>
+        <label style="flex-direction:row;align-items:center;gap:.25rem"><input type="checkbox" data-cm-col="locale" checked> Locale</label>
+        <label style="flex-direction:row;align-items:center;gap:.25rem"><input type="checkbox" data-cm-col="status" checked> Status</label>
+        <label style="flex-direction:row;align-items:center;gap:.25rem"><input type="checkbox" data-cm-col="schedule" checked> Schedule</label>
+        <label style="flex-direction:row;align-items:center;gap:.25rem"><input type="checkbox" data-cm-col="updated" checked> Updated</label>
+      </div>
+      <div id="cm-bulk-bar" class="zcms-btn-group is-hidden">
+        <span class="zcms-badge zcms-badge-subtle" id="cm-selected-count">0 selected</span>
+        <button type="button" class="zcms-btn zcms-btn-primary" data-cm-bulk="publish">Bulk Publish</button>
+        <button type="button" class="zcms-btn" data-cm-bulk="draft">Set Draft</button>
+        <button type="button" class="zcms-btn" data-cm-bulk="archive">Archive</button>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-cm-bulk="delete">Delete</button>
+      </div>
+    </div>
+
+    <div class="zcms-card" style="overflow-x:auto">
+      <table class="zcms-admin-table">
+        <thead>
+          <tr>
+            <th style="width:28px"><input type="checkbox" id="cm-select-all" aria-label="Select all visible entries"></th>
+            <th>Slug</th>
+            <th>Title</th>
+            <th data-cm-th="collection">Collection</th>
+            <th data-cm-th="locale">Locale</th>
+            <th data-cm-th="status">Status</th>
+            <th data-cm-th="schedule">Schedule</th>
+            <th data-cm-th="updated">Updated</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="cm-table-body"></tbody>
+      </table>
+      <div class="zcms-row-between" style="margin-top:.75rem">
+        <span class="zcms-muted" id="cm-page-info">Showing 0 entries</span>
+        <div class="zcms-btn-group">
+          <button type="button" id="cm-prev-page" class="zcms-btn">← Prev</button>
+          <button type="button" id="cm-next-page" class="zcms-btn">Next →</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 1: VISUAL BLOCK EDITOR + LIVE PREVIEW -->
+  <section id="tab-editor" class="zcms-view">
+    <aside class="zcms-sidebar">
+      <div class="zcms-row-between">
+        <h2>Entries</h2>
+        <button type="button" id="zcms-new-entry" class="zcms-btn zcms-btn-primary">+ New</button>
+      </div>
+      <div class="zcms-sidebar-filters">
+        <input id="zcms-entry-search" type="search" placeholder="Filter slug or title..." aria-label="Filter entries by slug or title">
+        <select id="zcms-entry-filter" aria-label="Filter entries by status">
+          <option value="all">All Statuses</option>
+          <option value="published">Published</option>
+          <option value="draft">Draft</option>
+          <option value="archived">Archived</option>
+        </select>
+      </div>
+      <ul id="zcms-entry-list" class="zcms-list"></ul>
+      <div class="zcms-divider"></div>
+      <h3>Revisions</h3>
+      <ul id="zcms-rev-list" class="zcms-list zcms-rev-list"></ul>
+    </aside>
+
+    <div class="zcms-editor-pane">
+      <div class="zcms-row-between">
+        <div class="zcms-btn-group">
+          <h2 id="zcms-editor-heading" style="margin:0">Edit Entry</h2>
+          <span id="zcms-dirty-pill" class="zcms-badge zcms-badge-warn is-hidden">Unsaved</span>
+        </div>
+        <div class="zcms-btn-group">
+          <a id="zcms-open-current" href="/" target="_blank" rel="noopener" class="zcms-btn zcms-btn-ghost">Open Page ↗</a>
+          <button type="button" id="zcms-delete-entry" class="zcms-btn zcms-btn-danger">Delete</button>
+          <button type="button" id="zcms-save-entry" class="zcms-btn zcms-btn-primary" title="Shortcut: Ctrl+S">Save &amp; Publish</button>
+        </div>
+      </div>
+
+      <div class="zcms-card zcms-meta-grid">
+        <label>Slug <input id="f-slug" type="text" placeholder="/about"></label>
+        <label>Collection <input id="f-collection" type="text" list="zcms-collections-list" placeholder="pages"></label>
+        <label>Status
+          <select id="f-status">
+            <option value="published">Published</option>
+            <option value="draft">Draft</option>
+            <option value="archived">Archived</option>
+          </select>
+        </label>
+        <label class="zcms-span-3">SEO Title (25–65 chars) <input id="f-title" type="text"></label>
+        <label class="zcms-span-3">Meta Description (110–160 chars) <textarea id="f-desc" rows="2"></textarea></label>
+        <label>Robots
+          <select id="f-robots">
+            <option value="">Default (index, follow)</option>
+            <option value="index, follow">index, follow</option>
+            <option value="noindex, follow">noindex, follow</option>
+            <option value="noindex, nofollow">noindex, nofollow</option>
+          </select>
+        </label>
+        <label>Author <input id="f-author" type="text" placeholder="Editorial Team"></label>
+        <label>Tags (comma-separated) <input id="f-tags" type="text" placeholder="seo, rust, cms"></label>
+        <label>OG Image URL <input id="f-og-image" type="text" placeholder="/media/hero.png"></label>
+        <label>Pick OG Image <select id="f-og-picker"><option value="">Select media...</option></select></label>
+        <label>OG Image Alt <input id="f-og-alt" type="text" placeholder="Descriptive social preview alt"></label>
+        <label class="zcms-span-3">Excerpt (used in PostList cards) <input id="f-excerpt" type="text" placeholder="Optional 1-sentence summary..."></label>
+        <label>Locale (i18n) <input id="f-locale" type="text" value="en" placeholder="en, es, fr, de, hi"></label>
+        <label>Translation Group (hreflang) <input id="f-tgroup" type="text" placeholder="e.g. about-page"></label>
+        <label style="justify-content:flex-end"><button type="button" id="zcms-add-translation" class="zcms-btn">+ Add Translation</button></label>
+        <label>Schedule Publish (UTC) <input id="f-publish-at" type="datetime-local"></label>
+        <label>Schedule Unpublish (UTC) <input id="f-unpublish-at" type="datetime-local"></label>
+        <label style="justify-content:flex-end"><span class="zcms-muted" style="font-size:11px">Auto-publishes Drafts / archives Published pages on schedule.</span></label>
+      </div>
+
+      <div id="zcms-custom-fields-card" class="zcms-card is-hidden">
+        <div class="zcms-row-between" style="margin-bottom:.5rem">
+          <h3 style="margin:0" id="zcms-custom-fields-title">Structured Fields</h3>
+          <span class="zcms-badge zcms-badge-subtle" id="zcms-custom-fields-badge">Schema Active</span>
+        </div>
+        <div id="zcms-custom-fields-grid" class="zcms-theme-grid" style="grid-template-columns:1fr 1fr"></div>
+      </div>
+
+      <div class="zcms-row-between">
+        <h3>Page Blocks</h3>
+        <div class="zcms-btn-group">
+          <select id="zcms-add-block-type" aria-label="Block type to add">
+            <option value="hero">Hero</option>
+            <option value="rich_text">Rich Text (Markdown)</option>
+            <option value="feature_grid">Feature Grid</option>
+            <option value="pricing_table">Pricing Table</option>
+            <option value="faq">FAQ Accordion</option>
+            <option value="comparison_table">Comparison Table</option>
+            <option value="callout">Callout / Alert</option>
+            <option value="code_block">Code Block</option>
+            <option value="post_list">Post List (Dynamic)</option>
+            <option value="media_figure">Media Figure</option>
+            <option value="cta_banner">CTA Banner</option>
+            <option value="audio_embed">Audio Embed</option>
+          </select>
+          <button type="button" id="zcms-add-block-btn" class="zcms-btn">+ Add Block</button>
+        </div>
+      </div>
+      <div id="zcms-blocks-container" class="zcms-blocks"></div>
+    </div>
+
+    <aside class="zcms-preview-pane">
+      <div class="zcms-row-between">
+        <div class="zcms-btn-group">
+          <button type="button" class="zcms-subtab is-active" data-preview="html">Live HTML</button>
+          <button type="button" class="zcms-subtab" data-preview="md">.md Twin</button>
+          <button type="button" class="zcms-subtab" data-preview="audit">SEO Audit</button>
+        </div>
+        <span id="zcms-seo-score" class="zcms-score">SEO: --</span>
+      </div>
+      <iframe id="zcms-preview-frame" class="zcms-preview-frame" title="Live SSR Preview" sandbox="allow-same-origin"></iframe>
+      <pre id="zcms-preview-md" class="zcms-code-box is-hidden"></pre>
+      <div id="zcms-preview-audit" class="zcms-audit-box is-hidden"></div>
+    </aside>
+  </section>
+
+  <!-- TAB: CONTENT-TYPE / SCHEMA BUILDER (P1) -->
+  <section id="tab-schemas" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Content-Type Schema Builder</h2>
+        <p class="zcms-muted">Define custom structured collections (e.g. <code>products</code>, <code>authors</code>, <code>case-studies</code>) with typed fields, uniqueness, required validation, and private API-hidden fields.</p>
+      </div>
+    </div>
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <h3>Create or Edit Content Type</h3>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr;margin-bottom:.75rem">
+          <label>Collection ID (slug) <input id="sc-id" type="text" placeholder="products"></label>
+          <label>Display Name <input id="sc-name" type="text" placeholder="Products"></label>
+          <label class="zcms-span-2">Description <input id="sc-desc" type="text" placeholder="Structured catalog items with pricing and SKU"></label>
+          <label class="zcms-span-2" style="flex-direction:row;align-items:center;gap:.4rem"><input id="sc-single" type="checkbox"> <strong>Single Type</strong> (singleton — enforces at most 1 entry in this collection, e.g. Global Banner)</label>
+        </div>
+        <div class="zcms-row-between" style="margin-bottom:.5rem">
+          <span class="zcms-wiz-step" style="margin:0">Fields</span>
+          <button type="button" id="sc-add-field-btn" class="zcms-btn">+ Add Field</button>
+        </div>
+        <div id="sc-fields-draft" style="display:grid;gap:.55rem;margin-bottom:.85rem"></div>
+        <div class="zcms-btn-group">
+          <button type="button" id="sc-save-btn" class="zcms-btn zcms-btn-primary">Save Content Type</button>
+          <button type="button" id="sc-reset-btn" class="zcms-btn">Reset Form</button>
+        </div>
+      </div>
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Defined Content Types</h3>
+          <span class="zcms-muted" id="zcms-schemas-count">0 types</span>
+        </div>
+        <ul id="zcms-schemas-list" class="zcms-list" style="margin-top:.65rem"></ul>
+      </div>
+    </div>
+
+    <div class="zcms-two-col" style="margin-top:1rem">
+      <div class="zcms-card">
+        <h3>Reusable Components (Embeddable &amp; Dynamic Zones)</h3>
+        <p class="zcms-muted" style="margin-top:0;font-size:12px">Define a reusable field group once (e.g. <code>author_bio</code> or <code>promo_card</code>) and reference it from any Content Type's <code>component</code> or <code>dynamic_zone</code> field.</p>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr 1fr;margin-bottom:.65rem">
+          <label>Component ID <input id="comp-id" type="text" placeholder="author_bio"></label>
+          <label>Display Name <input id="comp-name" type="text" placeholder="Author Bio"></label>
+          <label>Category <input id="comp-cat" type="text" placeholder="Editorial"></label>
+        </div>
+        <div class="zcms-row-between" style="margin-bottom:.45rem">
+          <span class="zcms-wiz-step" style="margin:0">Component Fields</span>
+          <button type="button" id="comp-add-field-btn" class="zcms-btn">+ Add Field</button>
+        </div>
+        <div id="comp-fields-draft" style="display:grid;gap:.45rem;margin-bottom:.75rem"></div>
+        <button type="button" id="comp-save-btn" class="zcms-btn zcms-btn-primary">Save Component</button>
+      </div>
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Defined Components</h3>
+          <span class="zcms-muted" id="zcms-components-count">0 components</span>
+        </div>
+        <ul id="zcms-components-list" class="zcms-list" style="margin-top:.65rem"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: NAV & FOOTER LAYOUT -->
+  <section id="tab-layout" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Global Header, Navigation &amp; Footer</h2>
+        <p class="zcms-muted">Links added here render on every public page and feed directly into Site Health's internal link graph.</p>
+      </div>
+      <button type="button" id="zcms-save-layout" class="zcms-btn zcms-btn-primary">Save Layout</button>
+    </div>
+    <div class="zcms-card zcms-theme-grid">
+      <label>Brand Name <input id="l-brand" type="text"></label>
+      <label>Header Style
+        <select id="l-header-style">
+          <option value="split">Split (Brand Left, Nav Right)</option>
+          <option value="centered">Centered</option>
+        </select>
+      </label>
+      <label>Logo URL <input id="l-logo" type="text" placeholder="/media/logo.png"></label>
+      <label>Pick Logo <select id="l-logo-picker" aria-label="Pick site logo from media library"><option value="">Select media...</option></select></label>
+      <label>Favicon URL <input id="l-favicon" type="text" placeholder="/media/favicon.png"></label>
+      <label>Pick Favicon <select id="l-favicon-picker" aria-label="Pick favicon from media library"><option value="">Select media...</option></select></label>
+      <label>Google Verification Meta <input id="l-verify" type="text" placeholder="Optional verification token"></label>
+      <label>Footer Copyright Text <input id="l-footer-text" type="text"></label>
+      <label class="zcms-span-3">Custom CSS (Sanitized Escape Hatch) <textarea id="l-custom-css" rows="3" placeholder=".zcms-hero { padding-top: 2.5rem; }"></textarea></label>
+    </div>
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3>Header Navigation Links</h3>
+          <button type="button" id="l-add-nav" class="zcms-btn">+ Add Nav Link</button>
+        </div>
+        <div id="l-nav-list" class="zcms-blocks"></div>
+      </div>
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3>Footer Links</h3>
+          <button type="button" id="l-add-footer" class="zcms-btn">+ Add Footer Link</button>
+        </div>
+        <div id="l-footer-list" class="zcms-blocks"></div>
+      </div>
+    </div>
+    <div class="zcms-card" style="margin-top:1rem">
+      <h3>Live Header &amp; Footer Preview</h3>
+      <iframe id="zcms-layout-preview" class="zcms-preview-frame" style="height:360px" title="Live Layout Preview" sandbox="allow-same-origin"></iframe>
+    </div>
+  </section>
+
+  <!-- TAB 2: SITE HEALTH -->
+  <section id="tab-site-health" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Site Health &amp; Link Radar</h2>
+        <p class="zcms-muted">Live on-page SEO score, orphan page detection, broken internal links, and redirect chain checks.</p>
+      </div>
+      <button type="button" id="zcms-refresh-health" class="zcms-btn zcms-btn-primary">Run Audit</button>
+    </div>
+    <div id="zcms-health-kpis" class="zcms-kpi-grid"></div>
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <h3>Orphan Pages &amp; Broken Links</h3>
+        <div id="zcms-health-alerts" class="zcms-audit-box"></div>
+      </div>
+      <div class="zcms-card">
+        <h3>Page-by-Page Audit</h3>
+        <table class="zcms-admin-table">
+          <thead><tr><th>Slug</th><th>Score</th><th>In / Out</th><th>Issues</th><th></th></tr></thead>
+          <tbody id="zcms-health-pages"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: CRAWLER PULSE -->
+  <section id="tab-crawler-pulse" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Search &amp; AI Crawler Pulse</h2>
+        <p class="zcms-muted">Verified search and AI crawler cadence, crawl budget waste, and published pages awaiting first crawl.</p>
+      </div>
+      <button type="button" id="zcms-refresh-pulse" class="zcms-btn zcms-btn-primary">Refresh Pulse</button>
+    </div>
+    <div id="zcms-pulse-kpis" class="zcms-kpi-grid"></div>
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <h3>Crawler Families (Verified vs. Spoofed)</h3>
+        <table class="zcms-admin-table">
+          <thead><tr><th>Crawler</th><th>Total</th><th>Verified</th><th>Spoofed</th><th>Waste</th></tr></thead>
+          <tbody id="zcms-pulse-families"></tbody>
+        </table>
+        <h3 style="margin-top:1rem">Published Pages Never Visited</h3>
+        <div id="zcms-pulse-unvisited" class="zcms-audit-box"></div>
+      </div>
+      <div class="zcms-card">
+        <h3>Import Server / Edge Logs (Nginx or Cloudflare JSON)</h3>
+        <textarea id="zcms-log-input" rows="5" style="width:100%;margin-bottom:.5rem" aria-label="Server or edge access logs to import" placeholder="Paste Nginx/Apache Combined or Cloudflare NDJSON lines..."></textarea>
+        <div class="zcms-btn-group">
+          <button type="button" id="zcms-log-sample" class="zcms-btn">Load Sample</button>
+          <button type="button" id="zcms-log-ingest" class="zcms-btn zcms-btn-primary">Analyze &amp; Import</button>
+        </div>
+        <h3 style="margin-top:1rem">Top Crawled &amp; Waste URLs</h3>
+        <div id="zcms-pulse-paths" class="zcms-audit-box"></div>
+        <details style="margin-top:1rem">
+          <summary class="zcms-muted" style="cursor:pointer;font-weight:600">Automate Log Streaming (Nginx / Cron 1-Liner)</summary>
+          <pre id="zcms-log-snippet" class="zcms-code-box" style="margin-top:.5rem"></pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: STARTER & CUSTOM TEMPLATES + GUIDED WIZARD -->
+  <section id="tab-templates" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Template Wizard &amp; Library</h2>
+        <p class="zcms-muted">Build a custom template in 4 guided steps, save your current page as a reusable blueprint, or import/export `.json` templates.</p>
+      </div>
+      <div class="zcms-btn-group">
+        <button type="button" id="zcms-save-current-tpl" class="zcms-btn">Save Current Page as Template</button>
+        <label class="zcms-btn" style="flex-direction:row;align-items:center;cursor:pointer;color:var(--text)">
+          Import .json
+          <input id="zcms-import-tpl-file" type="file" accept="application/json,.json" style="display:none" aria-label="Import custom template JSON file">
+        </label>
+      </div>
+    </div>
+
+    <div class="zcms-card zcms-wizard-card">
+      <h3>Guided 4-Step Custom Template Wizard</h3>
+      <div class="zcms-wizard-grid">
+        <div>
+          <span class="zcms-wiz-step">1. What are you building?</span>
+          <div id="wiz-goals" class="zcms-chip-row">
+            <button type="button" class="zcms-chip is-selected" data-goal="saas">SaaS / Product</button>
+            <button type="button" class="zcms-chip" data-goal="blog">Blog / Journal</button>
+            <button type="button" class="zcms-chip" data-goal="agency">Agency / Services</button>
+            <button type="button" class="zcms-chip" data-goal="docs">Docs / Help Center</button>
+            <button type="button" class="zcms-chip" data-goal="portfolio">Portfolio</button>
+          </div>
+
+          <span class="zcms-wiz-step" style="margin-top:.85rem">2. Pick a Visual Vibe (or 1 Brand Color Auto-Harmony)</span>
+          <div id="wiz-vibes" class="zcms-vibe-row"></div>
+          <div class="zcms-btn-group" style="margin-top:.5rem">
+            <label style="flex-direction:row;align-items:center;gap:.45rem">
+              Or pick 1 brand color:
+              <input id="wiz-brand-color" type="color" value="#1e3a8a" aria-label="Pick one brand color for auto-harmony">
+            </label>
+            <button type="button" id="wiz-auto-harmony-btn" class="zcms-btn">Auto-Harmonize Palette</button>
+          </div>
+        </div>
+
+        <div>
+          <span class="zcms-wiz-step">3. Sections to include</span>
+          <div id="wiz-sections" class="zcms-check-grid">
+            <label><input type="checkbox" value="hero" checked> Hero Banner</label>
+            <label><input type="checkbox" value="feature_grid" checked> Feature Grid</label>
+            <label><input type="checkbox" value="pricing_table" checked> Pricing Table</label>
+            <label><input type="checkbox" value="comparison_table"> Comparison Table</label>
+            <label><input type="checkbox" value="rich_text"> Editorial Section</label>
+            <label><input type="checkbox" value="post_list"> Latest Posts</label>
+            <label><input type="checkbox" value="callout"> Pro Tip Callout</label>
+            <label><input type="checkbox" value="faq" checked> FAQ Accordion</label>
+            <label><input type="checkbox" value="cta_banner" checked> CTA Banner</label>
+          </div>
+
+          <span class="zcms-wiz-step" style="margin-top:.85rem">4. Name &amp; Generate</span>
+          <div class="zcms-meta-grid">
+            <label>Template Name <input id="wiz-name" type="text" value="My SaaS Starter"></label>
+            <label>Brand / Site Name <input id="wiz-brand" type="text" value="Acme Studio"></label>
+            <label>Apply to Slug <input id="wiz-slug" type="text" value="/"></label>
+            <label class="zcms-span-3">One-Line Tagline <input id="wiz-tagline" type="text" value="Fast, search-ready pages published cleanly from one lightweight binary."></label>
+          </div>
+          <div class="zcms-btn-group" style="margin-top:.65rem">
+            <button type="button" id="wiz-save-only" class="zcms-btn">Save Template Only</button>
+            <button type="button" id="wiz-build-apply" class="zcms-btn zcms-btn-primary">Build, Save &amp; Apply</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <h3>Built-In &amp; Custom Templates</h3>
+    <div id="zcms-templates-grid" class="zcms-cards-grid"></div>
+  </section>
+
+  <!-- TAB 3: THEME CUSTOMIZER -->
+  <section id="tab-theme" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <h2>Theme Design Tokens</h2>
+      <button type="button" id="zcms-save-theme" class="zcms-btn zcms-btn-primary">Save Theme</button>
+    </div>
+    <div class="zcms-card">
+      <span class="zcms-wiz-step">Quick Visual Vibes &amp; 1-Click Brand Auto-Harmony</span>
+      <div id="theme-vibes" class="zcms-vibe-row" style="margin-bottom:.6rem"></div>
+      <div class="zcms-btn-group">
+        <label style="flex-direction:row;align-items:center;gap:.45rem">
+          Auto-Harmony from 1 Brand Color:
+          <input id="t-harmony-color" type="color" value="#1e3a8a" aria-label="Theme auto-harmony brand color">
+        </label>
+        <button type="button" id="t-harmony-btn" class="zcms-btn">Apply Auto-Harmony</button>
+      </div>
+    </div>
+    <div class="zcms-card zcms-theme-grid">
+      <label>Preset Name <input id="t-name" type="text"></label>
+      <label>Surface Background <input id="t-bg" type="color"></label>
+      <label>Card Background <input id="t-card" type="color"></label>
+      <label>Primary Text <input id="t-text" type="color"></label>
+      <label>Muted Text <input id="t-muted" type="color"></label>
+      <label>Accent Color <input id="t-accent" type="color"></label>
+      <label>Border Color <input id="t-border" type="color"></label>
+      <label>Corner Radius (px) <input id="t-radius" type="number" min="0" max="32"></label>
+      <label>Max Content Width (px) <input id="t-maxw" type="number" min="640" max="1440"></label>
+      <label class="zcms-span-3">Body Font Stack <input id="t-font-sans" type="text"></label>
+      <label class="zcms-span-3">Heading Font Stack <input id="t-font-heading" type="text"></label>
+    </div>
+    <div class="zcms-card">
+      <h3>Live Theme Preview</h3>
+      <iframe id="zcms-theme-preview" class="zcms-preview-frame" style="height:380px" title="Live Theme Preview" sandbox="allow-same-origin"></iframe>
+    </div>
+  </section>
+
+  <!-- TAB 4: MEDIA LIBRARY (P1 ENHANCED) -->
+  <section id="tab-media" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <h2>Media Library</h2>
+      <div class="zcms-btn-group">
+        <button type="button" id="m-view-grid" class="zcms-btn zcms-btn-primary">Grid</button>
+        <button type="button" id="m-view-table" class="zcms-btn">Table</button>
+      </div>
+    </div>
+    <div class="zcms-card zcms-media-upload">
+      <input id="m-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose image file to upload">
+      <input id="m-alt" type="text" placeholder="Descriptive alt text (required for SEO)" aria-label="Image alt text">
+      <input id="m-caption" type="text" placeholder="Optional caption" aria-label="Image caption">
+      <input id="m-folder" type="text" value="/" placeholder="/blog" style="max-width:130px" aria-label="Upload folder path">
+      <button type="button" id="m-upload-btn" class="zcms-btn zcms-btn-primary">Upload Image</button>
+    </div>
+    <div class="zcms-card zcms-media-upload">
+      <input id="m-import-url" type="url" placeholder="https://example.com/photo.png (Import from URL, SSRF-guarded)" style="flex:1;min-width:240px" aria-label="Import image from remote URL">
+      <button type="button" id="m-import-btn" class="zcms-btn">Import from URL</button>
+    </div>
+    <div class="zcms-card zcms-media-upload" style="margin-bottom:1rem">
+      <input id="m-search" type="search" placeholder="Search filename, alt, or caption..." style="flex:1;min-width:180px" aria-label="Search media">
+      <select id="m-folder-filter" aria-label="Filter media by folder"><option value="all">All Folders</option></select>
+      <select id="m-sort" aria-label="Sort media">
+        <option value="newest">Newest First</option>
+        <option value="name">Name (A–Z)</option>
+        <option value="size">Largest First</option>
+      </select>
+    </div>
+    <div id="zcms-media-grid" class="zcms-cards-grid"></div>
+    <div id="zcms-media-table-wrap" class="zcms-card is-hidden">
+      <table class="zcms-admin-table">
+        <thead><tr><th>Preview</th><th>Filename</th><th>Folder</th><th>Dimensions</th><th>Alt</th><th>Actions</th></tr></thead>
+        <tbody id="zcms-media-table-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- MEDIA DETAILS & REPLACE FILE MODAL (P1) -->
+  <dialog id="zcms-media-modal" class="zcms-modal">
+    <div class="zcms-row-between">
+      <h2 style="margin:0">Edit Media &amp; Replace File</h2>
+      <button type="button" id="zcms-media-modal-close" class="zcms-btn">Close</button>
+    </div>
+    <div class="zcms-modal-body" style="margin-top:.75rem">
+      <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr">
+        <label>Filename <input id="mm-filename" type="text"></label>
+        <label>Folder <input id="mm-folder" type="text" placeholder="/blog"></label>
+        <label class="zcms-span-2">Alt Text <input id="mm-alt" type="text"></label>
+        <label class="zcms-span-2">Caption <input id="mm-caption" type="text"></label>
+      </div>
+      <div class="zcms-btn-group" style="margin-top:.65rem">
+        <button type="button" id="mm-save-meta" class="zcms-btn zcms-btn-primary">Save Metadata</button>
+        <code id="mm-url-preview" class="zcms-muted" style="font-size:12px"></code>
+      </div>
+      <div class="zcms-divider"></div>
+      <h3 style="margin:.25rem 0">Replace Image File (Keeps Same URL)</h3>
+      <p class="zcms-muted" style="margin:0 0 .5rem;font-size:12px">Upload a new file to overwrite this asset in place without breaking any page or social links.</p>
+      <div class="zcms-media-upload">
+        <input id="mm-replace-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Replacement image file">
+        <button type="button" id="mm-replace-btn" class="zcms-btn zcms-btn-primary">Replace File</button>
+      </div>
+      <div class="zcms-divider"></div>
+      <h3 style="margin:.25rem 0">In-Browser Crop &amp; WebP Optimize</h3>
+      <div class="zcms-media-upload" style="margin-bottom:.5rem">
+        <select id="mm-crop-aspect" aria-label="Crop aspect ratio">
+          <option value="free">Original / Free</option>
+          <option value="16:9">16:9 (OG / Hero)</option>
+          <option value="1:1">1:1 (Square Avatar)</option>
+          <option value="4:3">4:3 (Card)</option>
+        </select>
+        <label style="flex-direction:row;align-items:center;gap:.35rem;font-size:12px">WebP Quality <input id="mm-crop-quality" type="range" min="50" max="95" value="85"></label>
+        <button type="button" id="mm-crop-apply" class="zcms-btn zcms-btn-primary">Crop &amp; Save WebP</button>
+      </div>
+      <canvas id="mm-crop-canvas" style="max-width:100%;max-height:220px;border:1px solid var(--border);border-radius:6px;display:block"></canvas>
+    </div>
+  </dialog>
+
+  <!-- TAB 5: REDIRECTS -->
+  <section id="tab-redirects" class="zcms-view zcms-container">
+    <h2>Redirects &amp; Gone Rules (301 / 302 / 410)</h2>
+    <div class="zcms-card zcms-redirect-form">
+      <input id="r-from" type="text" placeholder="/old-slug" aria-label="Redirect source path">
+      <input id="r-to" type="text" placeholder="/new-slug" aria-label="Redirect destination path">
+      <select id="r-code" aria-label="Redirect HTTP status code">
+        <option value="301">301 Permanent</option>
+        <option value="302">302 Temporary</option>
+        <option value="410">410 Gone</option>
+      </select>
+      <button type="button" id="r-add-btn" class="zcms-btn zcms-btn-primary">Add Rule</button>
+    </div>
+    <ul id="zcms-redirect-list" class="zcms-list"></ul>
+  </section>
+
+  <!-- TAB: INTEGRATIONS & WEBHOOKS -->
+  <section id="tab-integrations" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Analytics, Search Verification &amp; Webhooks</h2>
+        <p class="zcms-muted">Strict ID-only integrations (zero raw script injection, never loaded on /admin, 0 bytes when blank).</p>
+      </div>
+      <button type="button" id="zcms-save-integrations" class="zcms-btn zcms-btn-primary">Save Integrations</button>
+    </div>
+    <div class="zcms-card zcms-theme-grid">
+      <label>GA4 Measurement ID <input id="i-ga4" type="text" placeholder="G-XXXXXXXXXX"></label>
+      <label>GTM Container ID <input id="i-gtm" type="text" placeholder="GTM-XXXXXXX"></label>
+      <label>Microsoft Clarity ID <input id="i-clarity" type="text" placeholder="abc123def4"></label>
+      <label>Plausible Domain <input id="i-plausible-dom" type="text" placeholder="example.com"></label>
+      <label>Plausible Script URL <input id="i-plausible-url" type="text" placeholder="https://plausible.io/js/script.js"></label>
+      <label>Cloudflare Beacon Token <input id="i-cf-token" type="text" placeholder="32-char hex token"></label>
+      <label>Umami Website ID <input id="i-umami-id" type="text" placeholder="UUID"></label>
+      <label>Umami Script URL <input id="i-umami-url" type="text" placeholder="https://analytics.example.com/script.js"></label>
+      <label>Bing Webmaster Meta <input id="i-bing" type="text" placeholder="Hex msvalidate.01 token"></label>
+      <label>IndexNow Key <span style="font-weight:400">(<a id="i-indexnow-verify" href="#" target="_blank" rel="noopener" class="is-hidden">Verify .txt ↗</a>)</span> <input id="i-indexnow" type="text" placeholder="8-128 char key"></label>
+      <label>Form Forward Webhook URL <input id="i-form-url" type="text" placeholder="https://formspree.io/f/..."></label>
+      <label style="justify-content:center">
+        <span style="display:flex;align-items:center;gap:.4rem"><input id="i-dnt" type="checkbox"> Respect Do-Not-Track (DNT)</span>
+      </label>
+    </div>
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <h3>Outbound Webhooks (Zapier / n8n / Slack / CI)</h3>
+        <p class="zcms-muted" style="margin-top:0;font-size:12px">Real HTTP/HTTPS dispatch with SSRF guard, optional HMAC-SHA256 signing (<code>X-ZeeML-Signature-256</code>), custom headers, and live test trigger.</p>
+        <div class="zcms-theme-grid" style="margin-bottom:.6rem">
+          <label>Name <input id="w-name" type="text" placeholder="Production Rebuild" aria-label="Webhook name"></label>
+          <label class="zcms-span-2">Target URL <input id="w-url" type="text" placeholder="https://hooks.example.com/zeeml" aria-label="Webhook target URL"></label>
+          <label class="zcms-span-3">Optional HMAC Secret <input id="w-secret" type="text" placeholder="Used to sign X-ZeeML-Signature-256" aria-label="Webhook HMAC secret"></label>
+        </div>
+        <div style="margin-bottom:.6rem">
+          <span class="zcms-wiz-step">Events</span>
+          <div id="w-events-checks" class="zcms-check-grid">
+            <label><input type="checkbox" value="entry.published" checked> entry.published</label>
+            <label><input type="checkbox" value="entry.updated" checked> entry.updated</label>
+            <label><input type="checkbox" value="entry.deleted"> entry.deleted</label>
+            <label><input type="checkbox" value="media.created"> media.created</label>
+            <label><input type="checkbox" value="media.deleted"> media.deleted</label>
+            <label><input type="checkbox" value="layout.updated"> layout.updated</label>
+            <label><input type="checkbox" value="form.submitted"> form.submitted</label>
+          </div>
+        </div>
+        <div style="margin-bottom:.65rem">
+          <div class="zcms-row-between" style="margin-bottom:.35rem">
+            <span class="zcms-wiz-step" style="margin:0">Custom Headers</span>
+            <button type="button" id="w-add-header-btn" class="zcms-btn">+ Add Header</button>
+          </div>
+          <div id="w-headers-list" style="display:grid;gap:.35rem"></div>
+        </div>
+        <button type="button" id="w-add-btn" class="zcms-btn zcms-btn-primary" style="margin-bottom:.85rem">+ Add Webhook</button>
+        <ul id="zcms-webhook-list" class="zcms-list"></ul>
+        <div class="zcms-divider"></div>
+        <div class="zcms-row-between">
+          <h4 style="margin:0">Recent Webhook Deliveries</h4>
+          <button type="button" id="w-refresh-deliveries" class="zcms-btn">Refresh</button>
+        </div>
+        <ul id="zcms-webhook-deliveries" class="zcms-list" style="margin-top:.5rem"></ul>
+      </div>
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Form Submissions Inbox</h3>
+          <button type="button" id="zcms-test-form-btn" class="zcms-btn">Send Test Submission</button>
+        </div>
+        <ul id="zcms-forms-list" class="zcms-list"></ul>
+        <details style="margin-top:.75rem">
+          <summary class="zcms-muted" style="cursor:pointer;font-weight:600">Copy Frontend Form POST Snippet</summary>
+          <pre id="zcms-form-snippet" class="zcms-code-box" style="margin-top:.45rem"></pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: SECURITY & API TOKENS (P0) -->
+  <section id="tab-security" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2>Admin Security &amp; Scoped API Tokens</h2>
+        <p class="zcms-muted">Protect your admin dashboard with a password-hashed session and issue scoped, expirable Bearer API tokens for Next.js, Astro, CI/CD, and external apps.</p>
+      </div>
+    </div>
+
+    <div class="zcms-card" id="zcms-admin-account-card">
+      <div class="zcms-row-between">
+        <div>
+          <h3 style="margin:0">Admin Account</h3>
+          <p class="zcms-muted" id="zcms-admin-account-status" style="margin:.3rem 0 0">Checking authentication status...</p>
+        </div>
+        <div class="zcms-btn-group">
+          <button type="button" id="zcms-open-setup-btn" class="zcms-btn zcms-btn-primary is-hidden">Create Super Admin</button>
+          <button type="button" id="zcms-security-signout-btn" class="zcms-btn zcms-btn-danger is-hidden">Sign Out</button>
+        </div>
+      </div>
+      <details id="zcms-change-pw-details" class="is-hidden" style="margin-top:.75rem">
+        <summary class="zcms-muted" style="cursor:pointer;font-weight:600">Change My Password</summary>
+        <div class="zcms-media-upload" style="margin-top:.55rem">
+          <input id="me-cur-pw" type="password" placeholder="Current password" aria-label="Current password">
+          <input id="me-new-pw" type="password" placeholder="New password (8+ chars, upper, lower, digit)" aria-label="New password" style="flex:1;min-width:220px">
+          <button type="button" id="me-change-pw-btn" class="zcms-btn zcms-btn-primary">Update Password</button>
+        </div>
+      </details>
+    </div>
+
+    <div class="zcms-two-col" style="margin-bottom:1rem">
+      <div class="zcms-card">
+        <h3>Add Team Member (RBAC)</h3>
+        <p class="zcms-muted" style="margin-top:0;font-size:12px"><strong>Super Admin</strong>: full access · <strong>Editor</strong>: publish &amp; manage content/media · <strong>Author</strong>: drafts &amp; media only.</p>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr">
+          <label>Name <input id="u-name" type="text" placeholder="Alex Rivera"></label>
+          <label>Role
+            <select id="u-role">
+              <option value="editor">Editor</option>
+              <option value="author" selected>Author</option>
+              <option value="super_admin">Super Admin</option>
+            </select>
+          </label>
+          <label>Email <input id="u-email" type="email" placeholder="alex@example.com"></label>
+          <label>Temporary Password <input id="u-password" type="password" placeholder="StrongPass123"></label>
+        </div>
+        <button type="button" id="u-create-btn" class="zcms-btn zcms-btn-primary" style="margin-top:.75rem">+ Create User</button>
+      </div>
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Team Members</h3>
+          <span class="zcms-muted" id="zcms-users-count">0 users</span>
+        </div>
+        <ul id="zcms-users-list" class="zcms-list" style="margin-top:.65rem"></ul>
+      </div>
+    </div>
+
+    <div class="zcms-two-col">
+      <div class="zcms-card">
+        <h3>Create Scoped API Token</h3>
+        <div id="zcms-new-token-banner" class="zcms-token-reveal is-hidden">
+          <strong>Copy your new API token now — it will not be shown again:</strong>
+          <div class="zcms-row-between" style="margin-top:.45rem;gap:.5rem">
+            <code id="zcms-new-token-value" style="word-break:break-all;font-size:12px"></code>
+            <button type="button" id="zcms-copy-new-token" class="zcms-btn zcms-btn-primary">Copy Token</button>
+          </div>
+        </div>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr">
+          <label>Token Name <input id="tok-name" type="text" placeholder="Next.js Production Read"></label>
+          <label>Expiration
+            <select id="tok-ttl">
+              <option value="7">7 Days</option>
+              <option value="30" selected>30 Days</option>
+              <option value="90">90 Days</option>
+              <option value="0">Unlimited</option>
+            </select>
+          </label>
+          <label class="zcms-span-2">Description <input id="tok-desc" type="text" placeholder="Used by frontend SSR build pipeline"></label>
+          <label class="zcms-span-2">Scope
+            <select id="tok-scope">
+              <option value="read_only">Read-Only (GET public entries, media, SEO)</option>
+              <option value="full_access">Full Access (All API read &amp; write endpoints)</option>
+              <option value="custom">Custom Permissions</option>
+            </select>
+          </label>
+        </div>
+        <div id="tok-custom-perms-wrap" class="is-hidden" style="margin-top:.65rem">
+          <span class="zcms-wiz-step">Custom Permissions</span>
+          <div id="tok-perms-checks" class="zcms-check-grid">
+            <label><input type="checkbox" value="entries:read" checked> entries:read</label>
+            <label><input type="checkbox" value="entries:write"> entries:write</label>
+            <label><input type="checkbox" value="media:write"> media:write</label>
+            <label><input type="checkbox" value="seo:read"> seo:read</label>
+            <label><input type="checkbox" value="seo:write"> seo:write</label>
+            <label><input type="checkbox" value="webhooks:manage"> webhooks:manage</label>
+            <label><input type="checkbox" value="settings:write"> settings:write</label>
+          </div>
+        </div>
+        <button type="button" id="tok-create-btn" class="zcms-btn zcms-btn-primary" style="margin-top:.85rem">Generate API Token</button>
+      </div>
+
+      <div class="zcms-card">
+        <div class="zcms-row-between">
+          <h3 style="margin:0">Active API Tokens</h3>
+          <span class="zcms-muted" id="zcms-tokens-count">0 tokens</span>
+        </div>
+        <ul id="zcms-tokens-list" class="zcms-list" style="margin-top:.65rem"></ul>
+      </div>
+    </div>
+
+    <div class="zcms-two-col" style="margin-top:1rem">
+      <div class="zcms-card">
+        <h3>Public End-User API Permissions</h3>
+        <p class="zcms-muted" style="margin-top:0;font-size:12px">Control which endpoints anonymous (unauthenticated) headless clients can call. Disabling a toggle immediately requires a Bearer API token or admin session.</p>
+        <div class="zcms-check-grid" style="grid-template-columns:1fr 1fr;margin-bottom:.75rem">
+          <label><input type="checkbox" id="pub-entries" checked> Public Entries Read (<code>GET /api/v1/entries</code>)</label>
+          <label><input type="checkbox" id="pub-media" checked> Public Media List (<code>GET /api/v1/media</code>)</label>
+          <label><input type="checkbox" id="pub-theme" checked> Public Theme &amp; Layout</label>
+          <label><input type="checkbox" id="pub-schemas" checked> Public Schemas &amp; Components</label>
+          <label><input type="checkbox" id="pub-seo" checked> Public SEO Health &amp; Pulse</label>
+          <label><input type="checkbox" id="pub-forms" checked> Public Form Submit (<code>POST /api/v1/forms/submit</code>)</label>
+        </div>
+        <button type="button" id="pub-save-btn" class="zcms-btn zcms-btn-primary">Save Public Policy</button>
+      </div>
+
+      <div class="zcms-card">
+        <h3>Transactional Email (Pure-Rust SMTP)</h3>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr">
+          <label>SMTP Host <input id="smtp-host" type="text" placeholder="smtp.postmarkapp.com"></label>
+          <label>Port <input id="smtp-port" type="number" value="587"></label>
+          <label>Username <input id="smtp-user" type="text" placeholder="apikey / user@domain.com"></label>
+          <label>Password <input id="smtp-pass" type="password" placeholder="Leave blank to keep saved"></label>
+          <label>From Email <input id="smtp-from-email" type="email" placeholder="noreply@example.com"></label>
+          <label>From Name <input id="smtp-from-name" type="text" placeholder="ZeeML CMS"></label>
+          <label class="zcms-span-2" style="flex-direction:row;align-items:center;gap:.4rem"><input id="smtp-tls" type="checkbox" checked> Use TLS / STARTTLS</label>
+        </div>
+        <div class="zcms-btn-group" style="margin-top:.65rem">
+          <button type="button" id="smtp-save-btn" class="zcms-btn zcms-btn-primary">Save SMTP Config</button>
+        </div>
+        <div class="zcms-divider"></div>
+        <div class="zcms-media-upload">
+          <input id="smtp-test-to" type="email" placeholder="Test recipient email..." style="flex:1" aria-label="Test email recipient">
+          <button type="button" id="smtp-test-btn" class="zcms-btn">Send Test Email</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 6: HEADLESS API EXPLORER -->
+  <section id="tab-headless" class="zcms-view zcms-container">
+    <h2>Dual-Mode &amp; Headless API</h2>
+    <p class="zcms-muted">Connect Next.js, Astro, Python, Go, or mobile apps with zero vendor lock-in. Pass <code>Authorization: Bearer &lt;ZEEML_CMS_API_TOKEN&gt;</code> on write calls in production.</p>
+    <div id="zcms-headless-cards" class="zcms-cards-grid"></div>
+    <div class="zcms-card" style="margin-top:1rem">
+      <div class="zcms-row-between">
+        <h3 style="margin:0">Quick Integration Snippets (curl / JavaScript / Python)</h3>
+        <button type="button" id="zcms-copy-api-snippet" class="zcms-btn">Copy Snippets</button>
+      </div>
+      <pre id="zcms-headless-snippets" class="zcms-code-box"></pre>
+    </div>
+  </section>
+
+  <script type="module" src="/admin/app.js"></script>
+</body>
+</html>

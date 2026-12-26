@@ -1,0 +1,13 @@
+[package]
+name = "zeeml-cms-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, zero-OS CMS block schema, Dual-Mode HTML/Markdown/JSON-LD renderer, and SEO linter (native + wasm32)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

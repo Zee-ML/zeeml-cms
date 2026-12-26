@@ -1,0 +1,383 @@
+use serde::{Deserialize, Serialize};
+
+/// Canonical typed block definitions (Guardrail #4: strict typed Block JSON, no unvalidated raw script/HTML).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Block {
+    Hero {
+        heading: String,
+        subheading: String,
+        #[serde(default)]
+        cta_label: Option<String>,
+        #[serde(default)]
+        cta_href: Option<String>,
+        #[serde(default)]
+        align: Option<String>,
+        #[serde(default)]
+        image_src: Option<String>,
+        #[serde(default)]
+        image_alt: Option<String>,
+    },
+    RichText {
+        #[serde(default)]
+        heading: Option<String>,
+        #[serde(default = "default_heading_level")]
+        heading_level: u8,
+        paragraphs: Vec<String>,
+    },
+    FeatureGrid {
+        heading: String,
+        #[serde(default)]
+        columns: Option<u8>,
+        items: Vec<FeatureItem>,
+    },
+    Faq {
+        heading: String,
+        items: Vec<FaqItem>,
+    },
+    ComparisonTable {
+        heading: String,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    PricingTable {
+        heading: String,
+        tiers: Vec<PricingTier>,
+    },
+    CodeBlock {
+        #[serde(default)]
+        heading: Option<String>,
+        language: String,
+        code: String,
+    },
+    Callout {
+        tone: String,
+        title: String,
+        body: String,
+    },
+    PostList {
+        heading: String,
+        collection: String,
+        #[serde(default = "default_post_list_max")]
+        max_items: usize,
+    },
+    MediaFigure {
+        src: String,
+        alt: String,
+        width: u32,
+        height: u32,
+        caption: String,
+    },
+    CtaBanner {
+        heading: String,
+        body: String,
+        button_label: String,
+        button_href: String,
+    },
+    AudioEmbed {
+        title: String,
+        #[serde(default)]
+        audio_url: Option<String>,
+        #[serde(default)]
+        duration_sec: Option<u32>,
+    },
+}
+
+fn default_heading_level() -> u8 {
+    2
+}
+
+fn default_post_list_max() -> usize {
+    6
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureItem {
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FaqItem {
+    pub question: String,
+    pub answer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PricingTier {
+    pub name: String,
+    pub price: String,
+    #[serde(default)]
+    pub period: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub highlighted: bool,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub cta_label: Option<String>,
+    #[serde(default)]
+    pub cta_href: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NavLink {
+    pub label: String,
+    pub href: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SiteLayout {
+    pub brand_name: String,
+    #[serde(default)]
+    pub logo_url: Option<String>,
+    #[serde(default)]
+    pub favicon_url: Option<String>,
+    #[serde(default = "default_header_style")]
+    pub header_style: String,
+    #[serde(default)]
+    pub nav_links: Vec<NavLink>,
+    #[serde(default)]
+    pub footer_links: Vec<NavLink>,
+    #[serde(default)]
+    pub footer_text: String,
+    #[serde(default)]
+    pub verification_meta: Option<String>,
+    #[serde(default)]
+    pub custom_css: String,
+}
+
+fn default_header_style() -> String {
+    "split".to_string()
+}
+
+impl Default for SiteLayout {
+    fn default() -> Self {
+        Self {
+            brand_name: "ZeeML CMS".to_string(),
+            logo_url: None,
+            favicon_url: None,
+            header_style: "split".to_string(),
+            nav_links: vec![NavLink {
+                label: "Home".to_string(),
+                href: "/".to_string(),
+            }],
+            footer_links: vec![
+                NavLink {
+                    label: "RSS".to_string(),
+                    href: "/rss.xml".to_string(),
+                },
+                NavLink {
+                    label: "Sitemap".to_string(),
+                    href: "/sitemap.xml".to_string(),
+                },
+            ],
+            footer_text: "Published with ZeeML CMS.".to_string(),
+            verification_meta: None,
+            custom_css: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SeoMeta {
+    pub title: String,
+    pub description: String,
+    pub canonical_path: String,
+    #[serde(default)]
+    pub robots: Option<String>,
+    #[serde(default)]
+    pub og_image: Option<String>,
+    #[serde(default)]
+    pub og_image_alt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContentEntry {
+    pub id: String,
+    pub collection: String,
+    pub slug: String,
+    pub status: EntryStatus,
+    pub seo: SeoMeta,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    #[serde(default)]
+    pub translation_group: Option<String>,
+    #[serde(default)]
+    pub publish_at: Option<String>,
+    #[serde(default)]
+    pub unpublish_at: Option<String>,
+    #[serde(default)]
+    pub custom_fields: std::collections::BTreeMap<String, serde_json::Value>,
+    pub blocks: Vec<Block>,
+    pub published_at: String,
+    pub updated_at: String,
+}
+
+pub fn default_locale() -> String {
+    "en".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Draft,
+    Published,
+    Archived,
+}
+
+/// Validates safe URLs (blocks control chars/CRLF, `javascript:`, `vbscript:`, and `data:text/html`).
+pub fn is_safe_url(raw: &str) -> bool {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('/') && !s.starts_with("//") {
+        return true;
+    }
+    if s.starts_with('#') {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") {
+        return true;
+    }
+    false
+}
+
+pub fn validate_site_layout(layout: &SiteLayout) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if layout.brand_name.trim().is_empty() {
+        errors.push("brand_name must not be empty".to_string());
+    }
+    if let Some(ref logo) = layout.logo_url {
+        if !logo.trim().is_empty() && !is_safe_url(logo) {
+            errors.push(format!("unsafe logo_url '{logo}'"));
+        }
+    }
+    if let Some(ref fav) = layout.favicon_url {
+        if !fav.trim().is_empty() && !is_safe_url(fav) {
+            errors.push(format!("unsafe favicon_url '{fav}'"));
+        }
+    }
+    for (i, link) in layout.nav_links.iter().enumerate() {
+        if !is_safe_url(&link.href) {
+            errors.push(format!("nav_links[{i}]: unsafe href '{}'", link.href));
+        }
+    }
+    for (i, link) in layout.footer_links.iter().enumerate() {
+        if !is_safe_url(&link.href) {
+            errors.push(format!("footer_links[{i}]: unsafe href '{}'", link.href));
+        }
+    }
+    let lower_css = layout.custom_css.to_ascii_lowercase();
+    if layout.custom_css.len() > 16_384 {
+        errors.push("custom_css exceeds 16 KB limit".to_string());
+    }
+    if lower_css.contains("</style")
+        || lower_css.contains("<script")
+        || lower_css.contains("@import")
+        || lower_css.contains("expression(")
+        || lower_css.contains("javascript:")
+        || lower_css.contains("vbscript:")
+        || lower_css.contains("data:text/html")
+    {
+        errors.push("custom_css contains disallowed directive (@import, </style, <script, expression, or unsafe URL)".to_string());
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validates a ContentEntry against structural & security invariants before saving or rendering.
+pub fn validate_entry(entry: &ContentEntry) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if entry.slug.trim().is_empty() || !entry.slug.starts_with('/') {
+        errors.push("slug must start with '/'".to_string());
+    }
+    if entry.seo.title.trim().is_empty() {
+        errors.push("seo.title must not be empty".to_string());
+    }
+    if entry.seo.description.trim().is_empty() {
+        errors.push("seo.description must not be empty".to_string());
+    }
+    if let Some(ref og) = entry.seo.og_image {
+        if !og.trim().is_empty() && !is_safe_url(og) {
+            errors.push(format!("seo.og_image: unsafe url '{og}'"));
+        }
+    }
+    for (idx, block) in entry.blocks.iter().enumerate() {
+        match block {
+            Block::Hero {
+                cta_href,
+                image_src,
+                ..
+            } => {
+                if let Some(href) = cta_href {
+                    if !href.trim().is_empty() && !is_safe_url(href) {
+                        errors.push(format!("block[{idx}]: unsafe cta_href '{href}'"));
+                    }
+                }
+                if let Some(src) = image_src {
+                    if !src.trim().is_empty() && !is_safe_url(src) {
+                        errors.push(format!("block[{idx}]: unsafe image_src '{src}'"));
+                    }
+                }
+            }
+            Block::CtaBanner { button_href, .. } if !is_safe_url(button_href) => {
+                errors.push(format!("block[{idx}]: unsafe button_href '{button_href}'"));
+            }
+            Block::PricingTable { tiers, .. } => {
+                for (ti, t) in tiers.iter().enumerate() {
+                    if let Some(ref href) = t.cta_href {
+                        if !href.trim().is_empty() && !is_safe_url(href) {
+                            errors.push(format!("block[{idx}].tiers[{ti}]: unsafe cta_href '{href}'"));
+                        }
+                    }
+                }
+            }
+            Block::MediaFigure { src, alt, width, height, .. } => {
+                if !is_safe_url(src) {
+                    errors.push(format!("block[{idx}]: unsafe media src '{src}'"));
+                }
+                if alt.trim().is_empty() {
+                    errors.push(format!("block[{idx}]: media figure requires non-empty alt"));
+                }
+                if *width == 0 || *height == 0 {
+                    errors.push(format!("block[{idx}]: media figure requires explicit width and height > 0"));
+                }
+            }
+            Block::AudioEmbed { audio_url: Some(url), .. } if !is_safe_url(url) => {
+                errors.push(format!("block[{idx}]: unsafe audio_url '{url}'"));
+            }
+            Block::RichText { heading_level, .. } if !(2..=6).contains(heading_level) => {
+                errors.push(format!("block[{idx}]: rich_text heading_level must be between 2 and 6"));
+            }
+            _ => {}
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}

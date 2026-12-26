@@ -1,0 +1,1837 @@
+use crate::config::CmsConfig;
+use crate::crawler_pulse::{build_crawl_event, build_crawler_pulse, parse_access_logs};
+use crate::guardrails::{constant_time_eq, is_same_origin_csrf_safe};
+use crate::media::decode_base64;
+use crate::smtp::send_smtp_email;
+use crate::storage::{
+    AdminUserPublic, ApiToken, CmsStorage, PublicApiPolicy, RedirectRule, SmtpConfig,
+    WebhookSubscription,
+};
+use crate::webhooks::{deliver_webhook_now, dispatch_webhooks_async, download_remote_image};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeeml_cms_core::{
+    analyze_site_health_with_layout, audit_entry, find_starter_template, list_starter_templates,
+    render_document_html_full, render_document_html_with_context, render_entry_markdown,
+    render_llms_txt, render_rss_xml, render_sitemap_xml, strip_private_fields, validate_entry,
+    validate_entry_against_schema_with_components, validate_integrations, validate_site_layout,
+    ComponentSchema, ContentEntry, ContentTypeSchema, EntryStatus, RedirectInfo, SiteIntegrations,
+    SiteLayout, StarterTemplate, ThemeTokens,
+};
+
+const EMBED_ADMIN_HTML: &str = include_str!("../../../admin_ui/index.html");
+const EMBED_ADMIN_JS: &str = include_str!("../../../admin_ui/app.js");
+const EMBED_ADMIN_CSS: &str = include_str!("../../../admin_ui/styles.css");
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = TcpListener::bind(&addr)
+        .map_err(|e| format!("Failed binding {addr} (strict port binding): {e}"))?;
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    // P2 Background Scheduled Publish / Unpublish worker (checks every 30s)
+    {
+        let sched_store = Arc::clone(&storage);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let _ = run_scheduled_transitions(Arc::clone(&sched_store));
+        });
+    }
+
+    println!("====================================================");
+    println!("[zeeml-cms] Dual-Mode Rust CMS active on http://{addr}");
+    println!(
+        "[zeeml-cms] Admin UI: http://{addr}/admin ({})",
+        if cfg.dev_ui_from_disk {
+            "dev hot-reload from disk"
+        } else {
+            "embedded binary assets"
+        }
+    );
+    println!(
+        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | AI={} | TTS={}",
+        if cfg.is_prod { "production" } else { "development" },
+        cfg.max_concurrent_conns,
+        cfg.socket_timeout_secs,
+        cfg.ai_sidecar_url.as_deref().unwrap_or("disabled"),
+        cfg.tts_sidecar_url.as_deref().unwrap_or("disabled")
+    );
+    println!("====================================================");
+
+    for incoming in listener.incoming() {
+        if let Ok(mut stream) = incoming {
+            let cur = active_conns.fetch_add(1, Ordering::SeqCst);
+            if cur >= cfg.max_concurrent_conns {
+                active_conns.fetch_sub(1, Ordering::SeqCst);
+                let _ = write_text(
+                    &mut stream,
+                    503,
+                    "text/plain; charset=utf-8",
+                    "503 Service Unavailable: too many concurrent connections",
+                    true,
+                    None,
+                );
+                continue;
+            }
+            let guard = ActiveConnGuard(Arc::clone(&active_conns));
+            let cfg_clone = cfg.clone();
+            let store_clone = Arc::clone(&storage);
+            std::thread::spawn(move || {
+                let _guard = guard;
+                let _ = handle_connection(stream, &cfg_clone, store_clone);
+            });
+        }
+    }
+    Ok(())
+}
+
+fn load_admin_asset(cfg: &CmsConfig, rel_name: &str, embedded: &'static str) -> String {
+    if cfg.dev_ui_from_disk {
+        let p = cfg.admin_ui_dir.join(rel_name);
+        if let Ok(content) = fs::read_to_string(&p) {
+            return content;
+        }
+    }
+    embedded.to_string()
+}
+
+fn now_iso_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn normalize_schedule_iso(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() == 16 && t.contains('T') {
+        format!("{t}:00Z")
+    } else if t.len() == 19 && !t.ends_with('Z') {
+        format!("{t}Z")
+    } else {
+        t.to_string()
+    }
+}
+
+/// Runs due scheduled publish/unpublish transitions across all entries.
+fn run_scheduled_transitions(storage: Arc<CmsStorage>) -> (usize, usize) {
+    let now = now_iso_utc();
+    let entries = storage.list_entries().unwrap_or_default();
+    let mut published_count = 0usize;
+    let mut unpublished_count = 0usize;
+
+    for mut entry in entries {
+        let mut changed = false;
+        if entry.status == EntryStatus::Draft {
+            if let Some(ref pub_at) = entry.publish_at {
+                if !pub_at.trim().is_empty() && normalize_schedule_iso(pub_at) <= now {
+                    entry.status = EntryStatus::Published;
+                    entry.published_at = now.clone();
+                    entry.updated_at = now.clone();
+                    entry.publish_at = None;
+                    changed = true;
+                    published_count += 1;
+                }
+            }
+        }
+        if entry.status == EntryStatus::Published {
+            if let Some(ref unpub_at) = entry.unpublish_at {
+                if !unpub_at.trim().is_empty() && normalize_schedule_iso(unpub_at) <= now {
+                    entry.status = EntryStatus::Archived;
+                    entry.updated_at = now.clone();
+                    entry.unpublish_at = None;
+                    changed = true;
+                    unpublished_count += 1;
+                }
+            }
+        }
+        if changed && storage.put_entry(&entry).is_ok() {
+            let ev = if entry.status == EntryStatus::Published {
+                "entry.published"
+            } else {
+                "entry.updated"
+            };
+            dispatch_webhooks_async(
+                Arc::clone(&storage),
+                ev,
+                json!({ "slug": entry.slug, "scheduled": true, "status": entry.status }),
+            );
+        }
+    }
+    (published_count, unpublished_count)
+}
+
+fn fnv1a_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("W/\"{hash:016x}-{}\"", bytes.len())
+}
+
+fn parse_query_params(raw_target: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some((_, q)) = raw_target.split_once('?') else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+const SESSION_COOKIE_NAME: &str = "zcms_session";
+const SESSION_TTL_SECS: u64 = 7 * 86_400;
+
+enum AuthIdentity {
+    AdminSession(AdminUserPublic),
+    EnvMasterToken,
+    ScopedToken(ApiToken),
+    Anonymous,
+}
+
+fn extract_cookie(cookie_hdr: Option<&str>, name: &str) -> Option<String> {
+    let raw = cookie_hdr?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == name && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_identity(
+    cfg: &CmsConfig,
+    storage: &CmsStorage,
+    auth_header: Option<&str>,
+    cookie_header: Option<&str>,
+) -> AuthIdentity {
+    if let Some(provided) = auth_header {
+        let token = provided
+            .strip_prefix("Bearer ")
+            .or_else(|| provided.strip_prefix("bearer "))
+            .unwrap_or(provided)
+            .trim();
+        if let Some(expected) = cfg.api_token.as_deref() {
+            if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+                return AuthIdentity::EnvMasterToken;
+            }
+        }
+        if let Ok(Some(api_tok)) = storage.verify_api_token(token) {
+            return AuthIdentity::ScopedToken(api_tok);
+        }
+    }
+    if let Some(raw_cookie) = extract_cookie(cookie_header, SESSION_COOKIE_NAME) {
+        if let Ok(Some(sess)) = storage.validate_session(&raw_cookie) {
+            return AuthIdentity::AdminSession(AdminUserPublic {
+                id: sess.user_id,
+                email: sess.email,
+                name: sess.name,
+                role: sess.role,
+                created_at_epoch_sec: sess.created_at_epoch_sec,
+            });
+        }
+    }
+    AuthIdentity::Anonymous
+}
+
+fn required_permission(method: &str, path: &str) -> &'static str {
+    let is_write = matches!(method, "POST" | "PUT" | "DELETE");
+    if path.starts_with("/api/v1/tokens")
+        || path.starts_with("/api/v1/users")
+        || path.starts_with("/api/v1/settings/")
+        || path.starts_with("/api/v1/system/")
+    {
+        return "admin:full";
+    }
+    if path.starts_with("/api/v1/webhooks") || path.starts_with("/api/v1/forms/submissions") {
+        return "webhooks:manage";
+    }
+    if path.starts_with("/api/v1/media") {
+        return if is_write { "media:write" } else { "entries:read" };
+    }
+    if path.starts_with("/api/v1/seo/") {
+        return if is_write { "seo:write" } else { "seo:read" };
+    }
+    if path.starts_with("/api/v1/theme")
+        || path.starts_with("/api/v1/layout")
+        || path.starts_with("/api/v1/integrations")
+        || path.starts_with("/api/v1/redirects")
+        || path.starts_with("/api/v1/templates")
+        || path.starts_with("/api/v1/schemas")
+    {
+        return if is_write { "settings:write" } else { "entries:read" };
+    }
+    if is_write {
+        "entries:write"
+    } else {
+        "entries:read"
+    }
+}
+
+fn role_allows(role: &str, method: &str, path: &str) -> bool {
+    let is_write = matches!(method, "POST" | "PUT" | "DELETE");
+    match role {
+        "super_admin" => true,
+        "editor" => {
+            !path.starts_with("/api/v1/users")
+                && !path.starts_with("/api/v1/tokens")
+                && !path.starts_with("/api/v1/settings/")
+                && !path.starts_with("/api/v1/system/")
+        }
+        "author" => {
+            if path == "/api/v1/auth/me/password" || path == "/api/v1/preview" {
+                return true;
+            }
+            if !is_write {
+                return !path.starts_with("/api/v1/users")
+                    && !path.starts_with("/api/v1/tokens")
+                    && !path.starts_with("/api/v1/system/")
+                    && !path.starts_with("/api/v1/webhooks");
+            }
+            // Authors can create/edit entries (draft-only enforced in POST /api/v1/entries) and upload/update media
+            method == "POST" && (path == "/api/v1/entries" || path == "/api/v1/media" || path == "/api/v1/media/update")
+        }
+        _ => false,
+    }
+}
+
+fn token_allows(tok: &ApiToken, method: &str, path: &str) -> bool {
+    let is_write = matches!(method, "POST" | "PUT" | "DELETE");
+    let req_perm = required_permission(method, path);
+    match tok.scope.as_str() {
+        "full_access" => true,
+        "read_only" => !is_write && req_perm != "admin:full" && req_perm != "webhooks:manage",
+        "custom" => tok.permissions.iter().any(|p| p == req_perm || p == "*"),
+        _ => false,
+    }
+}
+
+fn is_sensitive_admin_get(path: &str) -> bool {
+    path == "/api/v1/tokens"
+        || path == "/api/v1/users"
+        || path == "/api/v1/webhooks"
+        || path == "/api/v1/webhooks/deliveries"
+        || path == "/api/v1/forms/submissions"
+        || path == "/api/v1/system/backup"
+        || path.starts_with("/api/v1/settings/")
+}
+
+fn public_policy_allows_anonymous(policy: &PublicApiPolicy, method: &str, path: &str) -> bool {
+    if method == "POST" && path == "/api/v1/forms/submit" {
+        return policy.forms_submit;
+    }
+    if method != "GET" {
+        return true;
+    }
+    if path == "/api/v1/entries" {
+        return policy.entries_read;
+    }
+    if path == "/api/v1/media" {
+        return policy.media_read;
+    }
+    if path == "/api/v1/theme" || path == "/api/v1/layout" {
+        return policy.theme_layout_read;
+    }
+    if path == "/api/v1/schemas" || path == "/api/v1/components" {
+        return policy.schemas_read;
+    }
+    if path.starts_with("/api/v1/seo/") {
+        return policy.seo_read;
+    }
+    true
+}
+
+fn build_session_cookie(raw_token: &str, max_age_secs: u64, is_prod: bool) -> String {
+    let secure = if is_prod { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure}"
+    )
+}
+
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADER_COUNT: usize = 64;
+
+enum LineRead {
+    Ok(String),
+    Eof,
+    TooLong,
+}
+
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<LineRead, std::io::Error> {
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if buf.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Ok(String::from_utf8_lossy(&buf).to_string()))
+            };
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Ok(LineRead::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(LineRead::Ok(String::from_utf8_lossy(&buf).to_string()));
+        } else {
+            let len = available.len();
+            if buf.len() + len > max_bytes {
+                reader.consume(len);
+                return Ok(LineRead::TooLong);
+            }
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        }
+    }
+}
+
+pub(crate) fn handle_connection(
+    mut stream: TcpStream,
+    cfg: &CmsConfig,
+    storage: Arc<CmsStorage>,
+) -> Result<(), std::io::Error> {
+    let timeout = Duration::from_secs(cfg.socket_timeout_secs);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let request_line = match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES)? {
+        LineRead::Eof => return Ok(()),
+        LineRead::TooLong => {
+            return write_text(&mut stream, 414, "text/plain; charset=utf-8", "414 URI Too Long", true, None);
+        }
+        LineRead::Ok(s) => s,
+    };
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_text(&mut stream, 400, "text/plain; charset=utf-8", "400 Bad Request", true, None);
+    }
+    let method = parts[0];
+    let raw_target = parts[1];
+    let path = raw_target.split('?').next().unwrap_or("/");
+    let query = parse_query_params(raw_target);
+
+    let mut content_length: usize = 0;
+    let mut user_agent = String::new();
+    let mut if_none_match = String::new();
+    let mut auth_header: Option<String> = None;
+    let mut cookie_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut header_count: usize = 0;
+
+    loop {
+        let line = match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                return write_text(&mut stream, 431, "text/plain; charset=utf-8", "431 Request Header Fields Too Large", true, None);
+            }
+            LineRead::Ok(s) => s,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return write_text(&mut stream, 431, "text/plain; charset=utf-8", "431 Too Many Headers", true, None);
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let val = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().unwrap_or(0).min(8 * 1024 * 1024);
+            } else if k.eq_ignore_ascii_case("user-agent") {
+                user_agent = val.to_string();
+            } else if k.eq_ignore_ascii_case("if-none-match") {
+                if_none_match = val.to_string();
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("cookie") {
+                cookie_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("host") {
+                host_header = Some(val.to_string());
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+
+    // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
+    if method == "GET" && (path == "/admin" || path == "/admin/") {
+        let html = load_admin_asset(cfg, "index.html", EMBED_ADMIN_HTML);
+        return write_text(&mut stream, 200, "text/html; charset=utf-8", &html, true, None);
+    }
+    if method == "GET" && path == "/admin/app.js" {
+        let js = load_admin_asset(cfg, "app.js", EMBED_ADMIN_JS);
+        return write_text(&mut stream, 200, "application/javascript; charset=utf-8", &js, true, None);
+    }
+    if method == "GET" && path == "/admin/styles.css" {
+        let css = load_admin_asset(cfg, "styles.css", EMBED_ADMIN_CSS);
+        return write_text(&mut stream, 200, "text/css; charset=utf-8", &css, true, None);
+    }
+    if method == "GET" && path == "/admin/cms_core.wasm" {
+        let wasm_candidates = [
+            cfg.admin_ui_dir.join("cms_core.wasm"),
+            std::path::PathBuf::from("target/wasm32-unknown-unknown/release/zeeml_cms_core.wasm"),
+        ];
+        for cand in wasm_candidates {
+            if let Ok(bytes) = fs::read(&cand) {
+                return write_bytes(&mut stream, 200, "application/wasm", &bytes, true, None, None);
+            }
+        }
+        return write_text(&mut stream, 404, "text/plain; charset=utf-8", "Wasm module not built", true, None);
+    }
+
+    // 2. Public Media serving (/media/<id>)
+    if method == "GET" && path.starts_with("/media/") {
+        let id = path.trim_start_matches("/media/");
+        return match storage.read_media_bytes(id) {
+            Ok(Some((asset, bytes))) => write_bytes(
+                &mut stream,
+                200,
+                &asset.mime,
+                &bytes,
+                false,
+                Some("public, max-age=31536000, immutable"),
+                Some(&fnv1a_etag(&bytes)),
+            ),
+            _ => write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Media Not Found", true, None),
+        };
+    }
+
+    // 3. Headless & Admin REST API (/api/v1/*)
+    if path.starts_with("/api/v1/") {
+        let is_public_form = method == "POST" && path == "/api/v1/forms/submit";
+        let is_public_auth = path == "/api/v1/auth/status"
+            || (method == "POST"
+                && matches!(
+                    path,
+                    "/api/v1/auth/setup" | "/api/v1/auth/login" | "/api/v1/auth/logout"
+                ));
+        let is_write = matches!(method, "POST" | "PUT" | "DELETE");
+        if is_write && !is_public_form && !is_same_origin_csrf_safe(origin_header.as_deref(), host_header.as_deref()) {
+            let payload = json!({ "status": "error", "error": "Forbidden: cross-origin write blocked (CSRF guard)" }).to_string();
+            return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+        }
+
+        let identity = resolve_identity(
+            cfg,
+            &storage,
+            auth_header.as_deref(),
+            cookie_header.as_deref(),
+        );
+        let has_admin = storage.has_admin_users().unwrap_or(false);
+        let auth_enforced = has_admin || cfg.api_token.is_some() || cfg.is_prod;
+
+        if !is_public_form && !is_public_auth {
+            let needs_auth = is_write || is_sensitive_admin_get(path);
+            match &identity {
+                AuthIdentity::EnvMasterToken => {}
+                AuthIdentity::AdminSession(user) => {
+                    if !role_allows(&user.role, method, path) {
+                        let payload = json!({
+                            "status": "error",
+                            "error": format!("Forbidden: role '{}' does not permit {} {}", user.role, method, path)
+                        })
+                        .to_string();
+                        return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+                    }
+                }
+                AuthIdentity::ScopedToken(tok) => {
+                    if !token_allows(tok, method, path) {
+                        let payload = json!({
+                            "status": "error",
+                            "error": format!("Forbidden: API token scope '{}' does not permit {} {}", tok.scope, method, path)
+                        })
+                        .to_string();
+                        return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+                    }
+                }
+                AuthIdentity::Anonymous => {
+                    if needs_auth && auth_enforced {
+                        let payload = json!({ "status": "error", "error": "Unauthorized: sign in or provide a valid Bearer API token" }).to_string();
+                        return write_text(&mut stream, 401, "application/json; charset=utf-8", &payload, true, None);
+                    }
+                    let policy = storage.get_public_api_policy().unwrap_or_default();
+                    if !public_policy_allows_anonymous(&policy, method, path) {
+                        let payload = json!({ "status": "error", "error": "Unauthorized: public anonymous access to this endpoint is disabled by Public API Permissions policy" }).to_string();
+                        return write_text(&mut stream, 401, "application/json; charset=utf-8", &payload, true, None);
+                    }
+                }
+            }
+        } else if is_public_form && matches!(identity, AuthIdentity::Anonymous) {
+            let policy = storage.get_public_api_policy().unwrap_or_default();
+            if !policy.forms_submit {
+                let payload = json!({ "status": "error", "error": "Forbidden: public form submissions are disabled by policy" }).to_string();
+                return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+            }
+        }
+        return handle_api(
+            method,
+            path,
+            &query,
+            &body,
+            cfg,
+            storage,
+            &identity,
+            cookie_header.as_deref(),
+            &mut stream,
+        );
+    }
+
+    // 4. Discovery routes: robots.txt, sitemap.xml, llms.txt, rss.xml, and /<indexnow_key>.txt
+    if method == "GET" && path.ends_with(".txt") && path.len() > 5 {
+        let integrations = storage.get_integrations().unwrap_or_default();
+        if let Some(ref key) = integrations.indexnow_key {
+            let expected = format!("/{}.txt", key.trim());
+            if path == expected {
+                return write_cached_text(&mut stream, "text/plain; charset=utf-8", key.trim(), &if_none_match, false);
+            }
+        }
+    }
+    if method == "GET" && path == "/robots.txt" {
+        let robots = format!(
+            "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: {}/sitemap.xml\n",
+            cfg.site_url.trim_end_matches('/')
+        );
+        return write_cached_text(&mut stream, "text/plain; charset=utf-8", &robots, &if_none_match, false);
+    }
+    if method == "GET" && path == "/sitemap.xml" {
+        let entries = storage.list_entries().unwrap_or_default();
+        let xml = render_sitemap_xml(&cfg.site_url, &entries);
+        return write_cached_text(&mut stream, "application/xml; charset=utf-8", &xml, &if_none_match, false);
+    }
+    if method == "GET" && path == "/llms.txt" {
+        let entries = storage.list_entries().unwrap_or_default();
+        let txt = render_llms_txt(&cfg.site_url, &cfg.site_name, &entries);
+        return write_cached_text(&mut stream, "text/markdown; charset=utf-8", &txt, &if_none_match, false);
+    }
+    if method == "GET" && path == "/rss.xml" {
+        let entries = storage.list_entries().unwrap_or_default();
+        let xml = render_rss_xml(&cfg.site_url, &cfg.site_name, &entries);
+        return write_cached_text(&mut stream, "application/rss+xml; charset=utf-8", &xml, &if_none_match, false);
+    }
+
+    // 5. Redirect rules (301/302/410) before SSR lookup
+    if method == "GET" {
+        if let Ok(Some(rule)) = storage.get_redirect(path) {
+            record_bot_hit(&storage, &user_agent, &peer_ip, path, rule.status_code);
+            if rule.status_code == 410 {
+                return write_text(&mut stream, 410, "text/plain; charset=utf-8", "410 Gone", true, None);
+            }
+            let safe_loc: String = rule
+                .to_path
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            let reason = if rule.status_code == 301 { "Moved Permanently" } else { "Found" };
+            let hdr = format!(
+                "HTTP/1.1 {} {reason}\r\nLocation: {safe_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                rule.status_code
+            );
+            stream.write_all(hdr.as_bytes())?;
+            return stream.flush();
+        }
+    }
+
+    // 6. Dual-Mode Public SSR HTML & .md Twin Routes
+    let is_md = path.ends_with(".md");
+    let lookup_slug = if path == "/index.md" {
+        "/"
+    } else if is_md {
+        path.trim_end_matches(".md")
+    } else {
+        path
+    };
+
+    let status_code;
+    let resp = match storage.get_entry_by_slug(lookup_slug) {
+        Ok(Some(entry)) if entry.status == EntryStatus::Published => {
+            status_code = 200;
+            if is_md {
+                let md = render_entry_markdown(&entry);
+                write_cached_text(&mut stream, "text/markdown; charset=utf-8", &md, &if_none_match, false)
+            } else {
+                let theme = storage.get_theme().unwrap_or_default();
+                let layout = storage.get_site_layout().unwrap_or_default();
+                let integrations = storage.get_integrations().unwrap_or_default();
+                let all_entries = storage.list_entries().unwrap_or_default();
+                let html = render_document_html_full(
+                    &cfg.site_url,
+                    &cfg.site_name,
+                    &entry,
+                    &theme,
+                    &layout,
+                    &integrations,
+                    &all_entries,
+                );
+                write_cached_text(&mut stream, "text/html; charset=utf-8", &html, &if_none_match, false)
+            }
+        }
+        _ => {
+            status_code = 404;
+            write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Not Found", true, None)
+        }
+    };
+
+    record_bot_hit(&storage, &user_agent, &peer_ip, path, status_code);
+    resp
+}
+
+fn record_bot_hit(storage: &CmsStorage, user_agent: &str, peer_ip: &str, path: &str, status: u16) {
+    if let Some(ev) = build_crawl_event(peer_ip, user_agent, path, status, "live_middleware") {
+        let _ = storage.record_crawl_event(&ev);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_api(
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &[u8],
+    cfg: &CmsConfig,
+    storage: Arc<CmsStorage>,
+    identity: &AuthIdentity,
+    cookie_header: Option<&str>,
+    stream: &mut TcpStream,
+) -> Result<(), std::io::Error> {
+    match (method, path) {
+        ("GET", "/api/v1/auth/status") => {
+            let has_admin = storage.has_admin_users().unwrap_or(false);
+            let (authenticated, auth_type, user) = match identity {
+                AuthIdentity::AdminSession(u) => (true, "session", Some(u.clone())),
+                AuthIdentity::EnvMasterToken => (true, "env_token", None),
+                AuthIdentity::ScopedToken(_) => (true, "api_token", None),
+                AuthIdentity::Anonymous => (false, "none", None),
+            };
+            let payload = json!({
+                "status": "ok",
+                "has_admin": has_admin,
+                "authenticated": authenticated,
+                "auth_type": auth_type,
+                "user": user,
+                "env_mode": if cfg.is_prod { "production" } else { "development" },
+                "env_token_configured": cfg.api_token.is_some()
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/auth/setup") => {
+            if storage.has_admin_users().unwrap_or(false) {
+                return write_text(
+                    stream,
+                    409,
+                    "application/json; charset=utf-8",
+                    r#"{"status":"error","error":"Admin account already configured. Please sign in."}"#,
+                    true,
+                    None,
+                );
+            }
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
+            let password = v.get("password").and_then(|s| s.as_str()).unwrap_or("");
+            match storage.create_first_admin(name, email, password) {
+                Ok(user) => match storage.create_session(&user, SESSION_TTL_SECS) {
+                    Ok((raw_sess, _)) => {
+                        let cookie = build_session_cookie(&raw_sess, SESSION_TTL_SECS, cfg.is_prod);
+                        let payload = json!({ "status": "ok", "user": AdminUserPublic::from(&user) }).to_string();
+                        write_text_with_cookie(stream, 200, "application/json; charset=utf-8", &payload, true, Some(&cookie))
+                    }
+                    Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+                },
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/auth/login") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
+            let password = v.get("password").and_then(|s| s.as_str()).unwrap_or("");
+            match storage.authenticate_admin(email, password) {
+                Ok(Some(user)) => match storage.create_session(&user, SESSION_TTL_SECS) {
+                    Ok((raw_sess, _)) => {
+                        let cookie = build_session_cookie(&raw_sess, SESSION_TTL_SECS, cfg.is_prod);
+                        let payload = json!({ "status": "ok", "user": AdminUserPublic::from(&user) }).to_string();
+                        write_text_with_cookie(stream, 200, "application/json; charset=utf-8", &payload, true, Some(&cookie))
+                    }
+                    Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+                },
+                Ok(None) => write_text(stream, 401, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid email or password"}"#, true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/auth/logout") => {
+            if let Some(raw_cookie) = extract_cookie(cookie_header, SESSION_COOKIE_NAME) {
+                let _ = storage.delete_session(&raw_cookie);
+            }
+            let clear_cookie = build_session_cookie("", 0, cfg.is_prod);
+            write_text_with_cookie(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                r#"{"status":"ok","signed_out":true}"#,
+                true,
+                Some(&clear_cookie),
+            )
+        }
+        ("GET", "/api/v1/tokens") => {
+            let tokens = storage.list_api_tokens().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "tokens": tokens }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/tokens") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            let description = v.get("description").and_then(|s| s.as_str()).unwrap_or("");
+            let scope = v.get("scope").and_then(|s| s.as_str()).unwrap_or("read_only");
+            let permissions: Vec<String> = v
+                .get("permissions")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ttl_days = v.get("ttl_days").and_then(|n| n.as_u64());
+            match storage.create_api_token(name, description, scope, permissions, ttl_days) {
+                Ok((view, plain_token)) => write_text(
+                    stream,
+                    200,
+                    "application/json; charset=utf-8",
+                    &json!({ "status": "ok", "token": view, "plain_token": plain_token }).to_string(),
+                    true,
+                    None,
+                ),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("DELETE", "/api/v1/tokens") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_api_token(id).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/users") => {
+            let users = storage.list_admin_users().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "users": users }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/users") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
+            let password = v.get("password").and_then(|s| s.as_str()).unwrap_or("");
+            let role = v.get("role").and_then(|s| s.as_str()).unwrap_or("author");
+            match storage.create_admin_user(name, email, password, role) {
+                Ok(u) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "user": AdminUserPublic::from(&u) }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/users/role") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
+            let role = v.get("role").and_then(|s| s.as_str()).unwrap_or("");
+            match storage.update_admin_role(email, role) {
+                Ok(u) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "user": u }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("DELETE", "/api/v1/users") => {
+            let email = query.get("email").map(|s| s.as_str()).unwrap_or("");
+            match storage.delete_admin_user(email) {
+                Ok(deleted) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/auth/me/password") => {
+            let AuthIdentity::AdminSession(user) = identity else {
+                return write_text(stream, 401, "application/json; charset=utf-8", r#"{"status":"error","error":"Sign in with an admin account to change password"}"#, true, None);
+            };
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let cur = v.get("current_password").and_then(|s| s.as_str()).unwrap_or("");
+            let next = v.get("new_password").and_then(|s| s.as_str()).unwrap_or("");
+            match storage.change_admin_password(&user.email, cur, next) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", r#"{"status":"ok","password_updated":true}"#, true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("GET", "/api/v1/schemas") => {
+            let schemas = storage.list_schemas().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "schemas": schemas }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/schemas") => match serde_json::from_slice::<ContentTypeSchema>(body) {
+            Ok(schema) => match storage.put_schema(&schema) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "schema": schema }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid schema JSON: {e}") }).to_string(), true, None),
+        },
+        ("DELETE", "/api/v1/schemas") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_schema(id).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/components") => {
+            let components = storage.list_components().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "components": components }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/components") => match serde_json::from_slice::<ComponentSchema>(body) {
+            Ok(comp) => match storage.put_component(&comp) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "component": comp }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid component JSON: {e}") }).to_string(), true, None),
+        },
+        ("DELETE", "/api/v1/components") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_component(id).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/settings/public-permissions") => {
+            let policy = storage.get_public_api_policy().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "policy": policy }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/settings/public-permissions") => match serde_json::from_slice::<PublicApiPolicy>(body) {
+            Ok(policy) => match storage.set_public_api_policy(&policy) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "policy": policy }).to_string(), true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid policy JSON: {e}") }).to_string(), true, None),
+        },
+        ("GET", "/api/v1/settings/smtp") => {
+            let mut smtp = storage.get_smtp_config().unwrap_or_default();
+            let has_password = !smtp.password.is_empty();
+            smtp.password = String::new();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "smtp": smtp, "has_password": has_password }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/settings/smtp") => match serde_json::from_slice::<SmtpConfig>(body) {
+            Ok(smtp) => match storage.set_smtp_config(&smtp) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", r#"{"status":"ok"}"#, true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid SMTP JSON: {e}") }).to_string(), true, None),
+        },
+        ("POST", "/api/v1/settings/smtp/test") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let to = v.get("to").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let smtp = storage.get_smtp_config().unwrap_or_default();
+            match send_smtp_email(
+                &smtp,
+                to,
+                &format!("[{}] Test Email Delivery", cfg.site_name),
+                "This is a test email sent from ZeeML CMS pure-Rust SMTP transport.",
+                false,
+            ) {
+                Ok((latency_ms, banner)) => write_text(
+                    stream,
+                    200,
+                    "application/json; charset=utf-8",
+                    &json!({ "status": "ok", "latency_ms": latency_ms, "server_banner": banner }).to_string(),
+                    true,
+                    None,
+                ),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("GET", "/api/v1/health") => {
+            let entries_count = storage.list_entries().map(|v| v.len()).unwrap_or(0);
+            let redirects_count = storage.list_redirects().map(|v| v.len()).unwrap_or(0);
+            let media_count = storage.list_media().map(|v| v.len()).unwrap_or(0);
+            let crawl_events = storage.count_crawl_events().unwrap_or(0);
+            let has_admin = storage.has_admin_users().unwrap_or(false);
+            let payload = json!({
+                "status": "ok",
+                "engine": "zeeml-cms-rust",
+                "mode": "dual_ssr_headless",
+                "env_mode": if cfg.is_prod { "production" } else { "development" },
+                "entries": entries_count,
+                "redirects": redirects_count,
+                "media": media_count,
+                "crawl_events": crawl_events,
+                "has_admin": has_admin,
+                "auth_protected": has_admin || cfg.api_token.is_some(),
+                "ai_sidecar": cfg.ai_sidecar_url.is_some(),
+                "tts_sidecar": cfg.tts_sidecar_url.is_some()
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("GET", "/api/v1/entries") => {
+            let is_anon = matches!(identity, AuthIdentity::Anonymous);
+            let schemas = if is_anon {
+                storage.list_schemas().unwrap_or_default()
+            } else {
+                vec![]
+            };
+            if let Some(slug) = query.get("slug") {
+                match storage.get_entry_by_slug(slug) {
+                    Ok(Some(mut entry)) => {
+                        if is_anon {
+                            if let Some(sc) = schemas.iter().find(|s| s.id == entry.collection) {
+                                strip_private_fields(&mut entry, sc);
+                            }
+                        }
+                        let theme = storage.get_theme().unwrap_or_default();
+                        let layout = storage.get_site_layout().unwrap_or_default();
+                        let all_entries = storage.list_entries().unwrap_or_default();
+                        let html = render_document_html_with_context(&cfg.site_url, &cfg.site_name, &entry, &theme, &layout, &all_entries);
+                        let markdown = render_entry_markdown(&entry);
+                        let audit = audit_entry(&entry, &html);
+                        let populate = query
+                            .get("populate")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
+                        let mut populated_relations = serde_json::Map::new();
+                        if populate {
+                            if let Ok(Some(sc)) = storage.get_schema(&entry.collection) {
+                                let all_schemas = storage.list_schemas().unwrap_or_default();
+                                for f in &sc.fields {
+                                    if f.field_type == zeeml_cms_core::FieldType::Relation {
+                                        if let Some(val) = entry.custom_fields.get(&f.name) {
+                                            let slugs: Vec<String> = if f.relation_many {
+                                                val.as_array()
+                                                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                                                    .unwrap_or_default()
+                                            } else {
+                                                val.as_str().map(|s| vec![s.to_string()]).unwrap_or_default()
+                                            };
+                                            let mut resolved: Vec<ContentEntry> = slugs
+                                                .iter()
+                                                .filter_map(|sl| all_entries.iter().find(|e| &e.slug == sl).cloned())
+                                                .collect();
+                                            if is_anon {
+                                                for r in &mut resolved {
+                                                    if let Some(rsc) = all_schemas.iter().find(|s| s.id == r.collection) {
+                                                        strip_private_fields(r, rsc);
+                                                    }
+                                                }
+                                            }
+                                            let v = if f.relation_many {
+                                                serde_json::to_value(resolved).unwrap_or(Value::Null)
+                                            } else {
+                                                resolved.into_iter().next().and_then(|x| serde_json::to_value(x).ok()).unwrap_or(Value::Null)
+                                            };
+                                            populated_relations.insert(f.name.clone(), v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let payload = json!({
+                            "status": "ok",
+                            "entry": entry,
+                            "populated_relations": populated_relations,
+                            "html": html,
+                            "markdown": markdown,
+                            "audit": audit
+                        })
+                        .to_string();
+                        write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+                    }
+                    _ => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Entry not found"}"#, true, None),
+                }
+            } else {
+                let mut entries = storage.list_entries().unwrap_or_default();
+                if is_anon && !schemas.is_empty() {
+                    for entry in &mut entries {
+                        if let Some(sc) = schemas.iter().find(|s| s.id == entry.collection) {
+                            strip_private_fields(entry, sc);
+                        }
+                    }
+                }
+                let payload = json!({ "status": "ok", "entries": entries }).to_string();
+                write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+            }
+        }
+        ("POST", "/api/v1/entries") => match serde_json::from_slice::<ContentEntry>(body) {
+            Ok(entry) => {
+                if let AuthIdentity::AdminSession(u) = identity {
+                    if u.role == "author" && entry.status == EntryStatus::Published {
+                        return write_text(
+                            stream,
+                            403,
+                            "application/json; charset=utf-8",
+                            r#"{"status":"error","error":"Forbidden: Authors can only save Draft entries. An Editor or Super Admin must publish."}"#,
+                            true,
+                            None,
+                        );
+                    }
+                }
+                if let Err(errs) = validate_entry(&entry) {
+                    let payload = json!({ "status": "error", "validation_errors": errs }).to_string();
+                    return write_text(stream, 400, "application/json; charset=utf-8", &payload, true, None);
+                }
+                if let Ok(Some(schema)) = storage.get_schema(&entry.collection) {
+                    let all_existing = storage.list_entries().unwrap_or_default();
+                    let components = storage.list_components().unwrap_or_default();
+                    if let Err(errs) = validate_entry_against_schema_with_components(
+                        &entry,
+                        &schema,
+                        &all_existing,
+                        &components,
+                    ) {
+                        let payload = json!({ "status": "error", "validation_errors": errs }).to_string();
+                        return write_text(stream, 400, "application/json; charset=utf-8", &payload, true, None);
+                    }
+                }
+                match storage.put_entry(&entry) {
+                    Ok(rev_id) => {
+                        let theme = storage.get_theme().unwrap_or_default();
+                        let layout = storage.get_site_layout().unwrap_or_default();
+                        let all_entries = storage.list_entries().unwrap_or_default();
+                        let html = render_document_html_with_context(&cfg.site_url, &cfg.site_name, &entry, &theme, &layout, &all_entries);
+                        let audit = audit_entry(&entry, &html);
+                        let ev_name = if entry.status == EntryStatus::Published {
+                            "entry.published"
+                        } else {
+                            "entry.updated"
+                        };
+                        dispatch_webhooks_async(
+                            Arc::clone(&storage),
+                            ev_name,
+                            json!({
+                                "slug": entry.slug,
+                                "collection": entry.collection,
+                                "title": entry.seo.title,
+                                "rev_id": rev_id
+                            }),
+                        );
+                        let payload = json!({ "status": "ok", "slug": entry.slug, "rev_id": rev_id, "audit": audit }).to_string();
+                        write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+                    }
+                    Err(err) => {
+                        let payload = json!({ "status": "error", "error": err }).to_string();
+                        write_text(stream, 500, "application/json; charset=utf-8", &payload, true, None)
+                    }
+                }
+            }
+            Err(err) => {
+                let payload = json!({ "status": "error", "error": format!("Invalid JSON: {err}") }).to_string();
+                write_text(stream, 400, "application/json; charset=utf-8", &payload, true, None)
+            }
+        },
+        ("DELETE", "/api/v1/entries") => {
+            let slug = query.get("slug").map(|s| s.as_str()).unwrap_or("");
+            if slug.is_empty() || slug == "/" {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Cannot delete root '/' or empty slug"}"#, true, None);
+            }
+            let deleted = storage.delete_entry(slug).unwrap_or(false);
+            if deleted {
+                dispatch_webhooks_async(
+                    Arc::clone(&storage),
+                    "entry.deleted",
+                    json!({ "slug": slug }),
+                );
+            }
+            let payload = json!({ "status": "ok", "deleted": deleted, "slug": slug }).to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/entries/bulk") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let action = v.get("action").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let slugs: Vec<String> = v
+                .get("slugs")
+                .and_then(|a| a.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if !matches!(action, "publish" | "draft" | "archive" | "delete") || slugs.is_empty() {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid bulk action or empty slugs"}"#, true, None);
+            }
+            if let AuthIdentity::AdminSession(u) = identity {
+                if u.role == "author" && matches!(action, "publish" | "delete") {
+                    return write_text(stream, 403, "application/json; charset=utf-8", r#"{"status":"error","error":"Forbidden: Authors cannot bulk publish or delete entries"}"#, true, None);
+                }
+            }
+            let now = now_iso_utc();
+            let mut affected = 0usize;
+            let mut skipped = 0usize;
+            for sl in slugs {
+                if action == "delete" {
+                    if sl == "/" {
+                        skipped += 1;
+                        continue;
+                    }
+                    if storage.delete_entry(&sl).unwrap_or(false) {
+                        affected += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                } else if let Ok(Some(mut entry)) = storage.get_entry_by_slug(&sl) {
+                    entry.status = match action {
+                        "publish" => EntryStatus::Published,
+                        "draft" => EntryStatus::Draft,
+                        _ => EntryStatus::Archived,
+                    };
+                    entry.updated_at = now.clone();
+                    if storage.put_entry(&entry).is_ok() {
+                        affected += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                } else {
+                    skipped += 1;
+                }
+            }
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "action": action, "affected": affected, "skipped": skipped }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("POST", "/api/v1/scheduler/run") => {
+            let (published, unpublished) = run_scheduled_transitions(Arc::clone(&storage));
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "published": published, "unpublished": unpublished, "checked_at": now_iso_utc() }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("POST", "/api/v1/entries/rename") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let old_slug = v.get("old_slug").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let new_slug = v.get("new_slug").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let create_redirect = v.get("create_redirect").and_then(|b| b.as_bool()).unwrap_or(true);
+            if old_slug.is_empty() || old_slug == "/" || !new_slug.starts_with('/') || new_slug.starts_with("//") || old_slug == new_slug {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid old_slug or new_slug for rename"}"#, true, None);
+            }
+            let Ok(Some(mut entry)) = storage.get_entry_by_slug(old_slug) else {
+                return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Source entry not found"}"#, true, None);
+            };
+            entry.slug = new_slug.to_string();
+            entry.seo.canonical_path = new_slug.to_string();
+            if let Err(errs) = validate_entry(&entry) {
+                return write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "validation_errors": errs }).to_string(), true, None);
+            }
+            if let Err(e) = storage.put_entry(&entry) {
+                return write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None);
+            }
+            let _ = storage.delete_entry(old_slug);
+            let mut redirect_created = false;
+            if create_redirect {
+                let rule = RedirectRule {
+                    from_path: old_slug.to_string(),
+                    to_path: new_slug.to_string(),
+                    status_code: 301,
+                };
+                if storage.put_redirect(&rule).is_ok() {
+                    redirect_created = true;
+                }
+            }
+            let payload = json!({
+                "status": "ok",
+                "old_slug": old_slug,
+                "new_slug": new_slug,
+                "redirect_created": redirect_created
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("GET", "/api/v1/system/backup") => {
+            let exported_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let payload = json!({
+                "status": "ok",
+                "format": "zeeml-cms-backup-v1",
+                "exported_at_epoch_sec": exported_at,
+                "site_name": cfg.site_name,
+                "entries": storage.list_entries().unwrap_or_default(),
+                "theme": storage.get_theme().unwrap_or_default(),
+                "layout": storage.get_site_layout().unwrap_or_default(),
+                "redirects": storage.list_redirects().unwrap_or_default(),
+                "integrations": storage.get_integrations().unwrap_or_default(),
+                "webhooks": storage.list_webhooks().unwrap_or_default(),
+                "schemas": storage.list_schemas().unwrap_or_default(),
+                "custom_templates": storage.list_custom_templates().unwrap_or_default()
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("GET", "/api/v1/revisions") => {
+            let slug = query.get("slug").map(|s| s.as_str());
+            let revisions = storage.list_revisions(slug).unwrap_or_default();
+            let payload = json!({ "status": "ok", "revisions": revisions }).to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/revisions/restore") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let rev_id = v.get("rev_id").and_then(|n| n.as_u64()).unwrap_or(0);
+            match storage.restore_revision(rev_id) {
+                Ok(Some(entry)) => {
+                    let payload = json!({ "status": "ok", "restored_slug": entry.slug, "entry": entry }).to_string();
+                    write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+                }
+                Ok(None) => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Revision not found"}"#, true, None),
+                Err(e) => {
+                    let payload = json!({ "status": "error", "error": e }).to_string();
+                    write_text(stream, 500, "application/json; charset=utf-8", &payload, true, None)
+                }
+            }
+        }
+        ("GET", "/api/v1/redirects") => {
+            let redirects = storage.list_redirects().unwrap_or_default();
+            let payload = json!({ "status": "ok", "redirects": redirects }).to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/redirects") => match serde_json::from_slice::<RedirectRule>(body) {
+            Ok(rule) => match storage.put_redirect(&rule) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "redirect": rule }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid redirect JSON: {e}") }).to_string(), true, None),
+        },
+        ("DELETE", "/api/v1/redirects") => {
+            let from = query.get("from").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_redirect(from).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/theme") => {
+            let theme = storage.get_theme().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "theme": theme }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/theme") => match serde_json::from_slice::<ThemeTokens>(body) {
+            Ok(theme) => match storage.set_theme(&theme) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "theme": theme }).to_string(), true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid theme JSON: {e}") }).to_string(), true, None),
+        },
+        ("GET", "/api/v1/layout") => {
+            let layout = storage.get_site_layout().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "layout": layout }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/layout") => match serde_json::from_slice::<SiteLayout>(body) {
+            Ok(layout) => {
+                if let Err(errs) = validate_site_layout(&layout) {
+                    return write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "validation_errors": errs }).to_string(), true, None);
+                }
+                match storage.set_site_layout(&layout) {
+                    Ok(_) => {
+                        dispatch_webhooks_async(
+                            Arc::clone(&storage),
+                            "layout.updated",
+                            json!({ "brand_name": layout.brand_name }),
+                        );
+                        write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "layout": layout }).to_string(), true, None)
+                    }
+                    Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+                }
+            }
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid layout JSON: {e}") }).to_string(), true, None),
+        },
+        ("GET", "/api/v1/templates") => {
+            let builtins: Vec<Value> = list_starter_templates()
+                .into_iter()
+                .map(|t| {
+                    let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("is_custom".to_string(), Value::Bool(false));
+                    }
+                    v
+                })
+                .collect();
+            let customs: Vec<Value> = storage
+                .list_custom_templates()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| {
+                    let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("is_custom".to_string(), Value::Bool(true));
+                    }
+                    v
+                })
+                .collect();
+            let mut all = builtins;
+            all.extend(customs);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "templates": all }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/templates/custom") => match serde_json::from_slice::<StarterTemplate>(body) {
+            Ok(tpl) => match storage.put_custom_template(&tpl) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "template": tpl }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid template JSON: {e}") }).to_string(), true, None),
+        },
+        ("DELETE", "/api/v1/templates/custom") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_custom_template(id).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/templates/apply") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let tid = v.get("template_id").and_then(|s| s.as_str()).unwrap_or("");
+            let replace_home = v.get("replace_home").and_then(|b| b.as_bool()).unwrap_or(true);
+            let target_slug = v.get("target_slug").and_then(|s| s.as_str()).map(|s| s.trim()).filter(|s| s.starts_with('/'));
+            let tpl = find_starter_template(tid)
+                .or_else(|| storage.get_custom_template(tid).ok().flatten());
+            let Some(mut tpl) = tpl else {
+                return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Template not found"}"#, true, None);
+            };
+            let _ = storage.set_theme(&tpl.theme);
+            let applied_slug = if let Some(slug) = target_slug {
+                tpl.sample_entry.slug = slug.to_string();
+                tpl.sample_entry.seo.canonical_path = slug.to_string();
+                let _ = storage.put_entry(&tpl.sample_entry);
+                slug.to_string()
+            } else if replace_home {
+                let _ = storage.put_entry(&tpl.sample_entry);
+                tpl.sample_entry.slug.clone()
+            } else {
+                "/".to_string()
+            };
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "applied": tpl.id, "slug": applied_slug, "theme": tpl.theme }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/media") => {
+            let media = storage.list_media().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "media": media }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/media") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let filename = v.get("filename").and_then(|s| s.as_str()).unwrap_or("upload.png");
+            let mime = v.get("mime").and_then(|s| s.as_str()).unwrap_or("image/png");
+            let alt = v.get("alt").and_then(|s| s.as_str()).unwrap_or("Uploaded image");
+            let caption = v.get("caption").and_then(|s| s.as_str()).unwrap_or("");
+            let folder = v.get("folder").and_then(|s| s.as_str()).unwrap_or("/");
+            let b64 = v.get("data_base64").and_then(|s| s.as_str()).unwrap_or("");
+            let raw_b64 = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(b64);
+            match decode_base64(raw_b64).and_then(|bytes| storage.save_media_in_folder(filename, mime, alt, caption, folder, &bytes)) {
+                Ok(asset) => {
+                    dispatch_webhooks_async(
+                        Arc::clone(&storage),
+                        "media.created",
+                        json!({ "id": asset.id, "url": asset.url, "filename": asset.filename, "folder": asset.folder }),
+                    );
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "asset": asset }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/media/update") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
+            let filename = v.get("filename").and_then(|s| s.as_str());
+            let alt = v.get("alt").and_then(|s| s.as_str());
+            let caption = v.get("caption").and_then(|s| s.as_str());
+            let folder = v.get("folder").and_then(|s| s.as_str());
+            match storage.update_media_meta(id, filename, alt, caption, folder) {
+                Ok(Some(asset)) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "asset": asset }).to_string(), true, None),
+                Ok(None) => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Media asset not found"}"#, true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/media/replace") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
+            let mime = v.get("mime").and_then(|s| s.as_str()).unwrap_or("image/png");
+            let b64 = v.get("data_base64").and_then(|s| s.as_str()).unwrap_or("");
+            let raw_b64 = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(b64);
+            match decode_base64(raw_b64).and_then(|bytes| storage.replace_media_file(id, mime, &bytes)) {
+                Ok(Some(asset)) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "asset": asset }).to_string(), true, None),
+                Ok(None) => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Media asset not found"}"#, true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/media/import-url") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let url = v.get("url").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let alt = v.get("alt").and_then(|s| s.as_str()).unwrap_or("Imported image");
+            let caption = v.get("caption").and_then(|s| s.as_str()).unwrap_or("");
+            let folder = v.get("folder").and_then(|s| s.as_str()).unwrap_or("/");
+            match download_remote_image(url)
+                .and_then(|(fname, mime, bytes)| storage.save_media_in_folder(&fname, &mime, alt, caption, folder, &bytes))
+            {
+                Ok(asset) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "asset": asset }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("DELETE", "/api/v1/media") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_media(id).unwrap_or(false);
+            if deleted {
+                dispatch_webhooks_async(
+                    Arc::clone(&storage),
+                    "media.deleted",
+                    json!({ "id": id }),
+                );
+            }
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/preview") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let entry_val = v.get("entry").cloned().unwrap_or(Value::Null);
+            let theme: ThemeTokens = v
+                .get("theme")
+                .and_then(|t| serde_json::from_value(t.clone()).ok())
+                .unwrap_or_else(|| storage.get_theme().unwrap_or_default());
+            let layout: SiteLayout = v
+                .get("layout")
+                .and_then(|l| serde_json::from_value(l.clone()).ok())
+                .unwrap_or_else(|| storage.get_site_layout().unwrap_or_default());
+            let all_entries = storage.list_entries().unwrap_or_default();
+            match serde_json::from_value::<ContentEntry>(entry_val) {
+                Ok(entry) => {
+                    if let Err(errs) = validate_entry(&entry) {
+                        return write_text(stream, 400, "application/json; charset=utf-8", &json!({ "ok": false, "validation_errors": errs }).to_string(), true, None);
+                    }
+                    let html = render_document_html_with_context(&cfg.site_url, &cfg.site_name, &entry, &theme, &layout, &all_entries);
+                    let markdown = render_entry_markdown(&entry);
+                    let audit = audit_entry(&entry, &html);
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "ok": true, "html": html, "markdown": markdown, "audit": audit }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "ok": false, "validation_errors": [e.to_string()] }).to_string(), true, None),
+            }
+        }
+        ("GET", "/api/v1/seo/site-health") => {
+            let entries = storage.list_entries().unwrap_or_default();
+            let theme = storage.get_theme().unwrap_or_default();
+            let layout = storage.get_site_layout().unwrap_or_default();
+            let redirects: Vec<RedirectInfo> = storage
+                .list_redirects()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| RedirectInfo {
+                    from_path: r.from_path,
+                    to_path: r.to_path,
+                    status_code: r.status_code,
+                })
+                .collect();
+            let report = analyze_site_health_with_layout(&cfg.site_url, &cfg.site_name, &entries, &redirects, &theme, &layout);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "site_health": report }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/seo/crawler-pulse") => {
+            let events = storage.list_crawl_events(5000).unwrap_or_default();
+            let published_slugs: Vec<String> = storage
+                .list_entries()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.status == EntryStatus::Published)
+                .map(|e| e.slug)
+                .collect();
+            let pulse = build_crawler_pulse(&events, &published_slugs);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "crawler_pulse": pulse }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/seo/logs/ingest") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let mut parsed = Vec::new();
+            if let Some(raw_logs) = v.get("raw_logs").and_then(|s| s.as_str()) {
+                parsed.extend(parse_access_logs(raw_logs));
+            }
+            if let Some(arr) = v.get("events").and_then(|a| a.as_array()) {
+                for item in arr {
+                    let ip = item.get("ip").and_then(|s| s.as_str()).unwrap_or("");
+                    let ua = item.get("user_agent").and_then(|s| s.as_str()).unwrap_or("");
+                    let p = item.get("path").and_then(|s| s.as_str()).unwrap_or("/");
+                    let st = item.get("status").and_then(|n| n.as_u64()).unwrap_or(200) as u16;
+                    if let Some(ev) = build_crawl_event(ip, ua, p, st, "sdk_middleware") {
+                        parsed.push(ev);
+                    }
+                }
+            }
+            match storage.record_crawl_events_batch(&parsed) {
+                Ok(ingested) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "ingested_crawler_events": ingested }).to_string(), true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/seo/logs/prune") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let days = v.get("retention_days").and_then(|n| n.as_u64()).unwrap_or(90);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let cutoff = now.saturating_sub(days.saturating_mul(86_400));
+            match storage.prune_crawl_events_older_than(cutoff) {
+                Ok(pruned) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "pruned": pruned, "retention_days": days }).to_string(), true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("GET", "/api/v1/integrations") => {
+            let integrations = storage.get_integrations().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "integrations": integrations }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/integrations") => match serde_json::from_slice::<SiteIntegrations>(body) {
+            Ok(cfg_int) => {
+                if let Err(errs) = validate_integrations(&cfg_int) {
+                    return write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "validation_errors": errs }).to_string(), true, None);
+                }
+                match storage.set_integrations(&cfg_int) {
+                    Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "integrations": cfg_int }).to_string(), true, None),
+                    Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+                }
+            }
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid integrations JSON: {e}") }).to_string(), true, None),
+        },
+        ("GET", "/api/v1/webhooks") => {
+            let webhooks = storage.list_webhooks().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "webhooks": webhooks }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/webhooks") => match serde_json::from_slice::<WebhookSubscription>(body) {
+            Ok(hook) => match storage.put_webhook(&hook) {
+                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "webhook": hook }).to_string(), true, None),
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid webhook JSON: {e}") }).to_string(), true, None),
+        },
+        ("DELETE", "/api/v1/webhooks") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_webhook(id).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/webhooks/trigger") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("").trim();
+            match storage.get_webhook(id) {
+                Ok(Some(hook)) => {
+                    let test_payload = json!({
+                        "test": true,
+                        "site_name": cfg.site_name,
+                        "site_url": cfg.site_url,
+                        "webhook_id": hook.id,
+                        "webhook_name": hook.name
+                    });
+                    let delivery = deliver_webhook_now(&hook, "webhook.test", &test_payload, false);
+                    let saved = storage.record_webhook_delivery(&delivery).unwrap_or(delivery);
+                    write_text(
+                        stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        &json!({ "status": "ok", "delivery": saved }).to_string(),
+                        true,
+                        None,
+                    )
+                }
+                Ok(None) => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Webhook not found"}"#, true, None),
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("GET", "/api/v1/webhooks/deliveries") => {
+            let deliveries = storage.list_webhook_deliveries(50).unwrap_or_default();
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "deliveries": deliveries }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("POST", "/api/v1/forms/submit") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            // Honeypot spam trap: silently drop if hidden `_hp` field is non-empty
+            if v.get("_hp").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid submission"}"#, true, None);
+            }
+            let form_name = v.get("form_name").and_then(|s| s.as_str()).unwrap_or("contact");
+            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
+            let message = v.get("message").and_then(|s| s.as_str()).unwrap_or("");
+            let source_slug = v.get("source_slug").and_then(|s| s.as_str()).unwrap_or("/");
+            match storage.save_form_submission(form_name, name, email, message, source_slug) {
+                Ok(sub) => {
+                    dispatch_webhooks_async(
+                        Arc::clone(&storage),
+                        "form.submitted",
+                        json!({
+                            "id": sub.id,
+                            "form_name": sub.form_name,
+                            "name": sub.name,
+                            "email": sub.email,
+                            "source_slug": sub.source_slug
+                        }),
+                    );
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "submission_id": sub.id }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("GET", "/api/v1/forms/submissions") => {
+            let submissions = storage.list_form_submissions(100).unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "submissions": submissions }).to_string(), true, None)
+        }
+        ("DELETE", "/api/v1/forms/submissions") => {
+            let id = query.get("id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let deleted = storage.delete_form_submission(id).unwrap_or(false);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        _ => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"API route not found"}"#, true, None),
+    }
+}
+
+fn write_cached_text(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &str,
+    if_none_match: &str,
+    noindex: bool,
+) -> Result<(), std::io::Error> {
+    let etag = fnv1a_etag(body.as_bytes());
+    if !if_none_match.is_empty() && if_none_match.trim() == etag {
+        let hdr = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n");
+        stream.write_all(hdr.as_bytes())?;
+        return stream.flush();
+    }
+    write_text(stream, 200, content_type, body, noindex, Some(&etag))
+}
+
+fn write_text(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    noindex: bool,
+    etag: Option<&str>,
+) -> Result<(), std::io::Error> {
+    write_bytes_ext(stream, status, content_type, body.as_bytes(), noindex, None, etag, None)
+}
+
+fn write_text_with_cookie(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    noindex: bool,
+    set_cookie: Option<&str>,
+) -> Result<(), std::io::Error> {
+    write_bytes_ext(stream, status, content_type, body.as_bytes(), noindex, None, None, set_cookie)
+}
+
+fn write_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    noindex: bool,
+    cache_control: Option<&str>,
+    etag: Option<&str>,
+) -> Result<(), std::io::Error> {
+    write_bytes_ext(stream, status, content_type, body, noindex, cache_control, etag, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_bytes_ext(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    noindex: bool,
+    cache_control: Option<&str>,
+    etag: Option<&str>,
+    set_cookie: Option<&str>,
+) -> Result<(), std::io::Error> {
+    let reason = match status {
+        200 => "OK",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    };
+    let robots_hdr = if noindex { "X-Robots-Tag: noindex, nofollow\r\n" } else { "" };
+    let etag_hdr = etag.map(|e| format!("ETag: {e}\r\n")).unwrap_or_default();
+    let cookie_hdr = set_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let cc_hdr = cache_control
+        .map(|c| format!("Cache-Control: {c}\r\n"))
+        .unwrap_or_else(|| "Cache-Control: no-cache\r\n".to_string());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{robots_hdr}{etag_hdr}{cookie_hdr}{cc_hdr}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}

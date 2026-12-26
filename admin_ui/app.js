@@ -1,0 +1,2782 @@
+const VIBE_PRESETS = [
+  { id: 'editorial-navy', label: 'Editorial Navy', bg_surface: '#f8fafc', bg_card: '#ffffff', text_primary: '#0f172a', text_muted: '#475569', accent: '#1e3a8a', border: '#e2e8f0', font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif", font_heading: "Georgia, 'Times New Roman', serif", radius_px: 10, max_width_px: 880 },
+  { id: 'warm-paper', label: 'Warm Paper', bg_surface: '#fffdf8', bg_card: '#ffffff', text_primary: '#1e293b', text_muted: '#475569', accent: '#9a3412', border: '#fed7aa', font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif", font_heading: "Georgia, 'Times New Roman', serif", radius_px: 10, max_width_px: 800 },
+  { id: 'modern-slate', label: 'Modern Slate', bg_surface: '#f1f5f9', bg_card: '#ffffff', text_primary: '#0f172a', text_muted: '#475569', accent: '#0f4c81', border: '#cbd5e1', font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif", font_heading: "system-ui, -apple-system, 'Segoe UI', sans-serif", radius_px: 12, max_width_px: 1020 },
+  { id: 'minimal-ink', label: 'Minimal Ink', bg_surface: '#fafaf9', bg_card: '#ffffff', text_primary: '#1c1917', text_muted: '#57534e', accent: '#292524', border: '#e7e5e4', font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif", font_heading: "Georgia, 'Times New Roman', serif", radius_px: 6, max_width_px: 860 },
+  { id: 'emerald-saas', label: 'Emerald SaaS', bg_surface: '#f0fdf4', bg_card: '#ffffff', text_primary: '#052e16', text_muted: '#3f6212', accent: '#047857', border: '#bbf7d0', font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif", font_heading: "system-ui, -apple-system, 'Segoe UI', sans-serif", radius_px: 12, max_width_px: 1000 },
+  { id: 'royal-studio', label: 'Royal Studio', bg_surface: '#faf5ff', bg_card: '#ffffff', text_primary: '#1e1b4b', text_muted: '#4c1d95', accent: '#6d28d9', border: '#ddd6fe', font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif", font_heading: "system-ui, -apple-system, 'Segoe UI', sans-serif", radius_px: 12, max_width_px: 960 }
+];
+
+const GOAL_SECTION_DEFAULTS = {
+  saas: ['hero', 'feature_grid', 'pricing_table', 'faq', 'cta_banner'],
+  blog: ['hero', 'rich_text', 'post_list', 'callout', 'faq'],
+  agency: ['hero', 'feature_grid', 'comparison_table', 'faq', 'cta_banner'],
+  docs: ['hero', 'rich_text', 'callout', 'post_list', 'faq'],
+  portfolio: ['hero', 'feature_grid', 'rich_text', 'cta_banner']
+};
+
+function mixHexWithWhite(hex, whiteRatio) {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return '#f8fafc';
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const mix = (c) => Math.round(c * (1 - whiteRatio) + 255 * whiteRatio).toString(16).padStart(2, '0');
+  return `#${mix(r)}${mix(g)}${mix(b)}`;
+}
+
+function buildAutoHarmonyTheme(accentHex, name = 'brand-harmony') {
+  return {
+    name,
+    bg_surface: mixHexWithWhite(accentHex, 0.95),
+    bg_card: '#ffffff',
+    text_primary: '#0f172a',
+    text_muted: '#475569',
+    accent: accentHex,
+    border: mixHexWithWhite(accentHex, 0.78),
+    font_sans: "system-ui, -apple-system, 'Segoe UI', sans-serif",
+    font_heading: "system-ui, -apple-system, 'Segoe UI', sans-serif",
+    radius_px: 10,
+    max_width_px: 960
+  };
+}
+
+const state = {
+  entries: [],
+  activeEntry: null,
+  originalSlug: null,
+  isDirty: false,
+  theme: null,
+  layout: null,
+  templates: [],
+  media: [],
+  redirects: [],
+  integrations: null,
+  webhooks: [],
+  webhookDeliveries: [],
+  webhookHeadersDraft: [],
+  tokens: [],
+  users: [],
+  schemas: [],
+  components: [],
+  compFieldsDraft: [{ name: 'headline', label: 'Headline', field_type: 'text', required: true }],
+  publicPolicy: { entries_read: true, media_read: true, theme_layout_read: true, schemas_read: true, seo_read: true, forms_submit: true },
+  smtpConfig: { host: '', port: 587, username: '', password: '', from_email: '', from_name: 'ZeeML CMS', use_tls: true },
+  schemaFieldsDraft: [{ name: 'sku', label: 'SKU', field_type: 'uid', required: true, unique: true, private: false, enum_options: [], relation_collection: '', relation_many: false, component_id: '', allowed_components: [], condition: null }],
+  cmSelected: new Set(),
+  cmPage: 1,
+  cmVisibleCols: { collection: true, locale: true, status: true, schedule: true, updated: true },
+  mediaView: 'grid',
+  editingMediaId: null,
+  authStatus: { has_admin: false, authenticated: false, user: null, auth_type: 'none' },
+  submissions: [],
+  siteHealth: null,
+  crawlerPulse: null,
+  wizardGoal: 'saas',
+  wizardTheme: { ...VIBE_PRESETS[0], name: 'editorial-navy' },
+  previewMode: 'html',
+  wasm: null
+};
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg) {
+  const el = $('zcms-toast');
+  el.textContent = msg;
+  el.classList.remove('is-hidden');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.add('is-hidden'), 2600);
+}
+
+async function apiJson(url, opts = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const data = await res.json().catch(() => ({ status: 'error', error: `HTTP ${res.status}` }));
+  if (res.status === 401 && !url.startsWith('/api/v1/auth/')) {
+    showAuthOverlay('login', 'Session expired or unauthorized. Please sign in.');
+  }
+  return data;
+}
+
+function showAuthOverlay(mode = 'login', errMsg = '') {
+  const overlay = $('zcms-auth-overlay');
+  if (!overlay) return;
+  const isSetup = mode === 'setup';
+  overlay.dataset.mode = mode;
+  $('zcms-auth-title').textContent = isSetup ? 'Create Super Admin Account' : 'Sign In to ZeeML CMS';
+  $('zcms-auth-subtitle').textContent = isSetup
+    ? 'First-run setup: secure your dashboard with a password-hashed admin account.'
+    : 'Enter your administrator credentials to continue.';
+  $('zcms-auth-submit').textContent = isSetup ? 'Create Super Admin & Sign In' : 'Sign In';
+  $('auth-name-wrap').classList.toggle('is-hidden', !isSetup);
+  $('auth-policy-hint').classList.toggle('is-hidden', !isSetup);
+  $('zcms-auth-dismiss').classList.toggle('is-hidden', !isSetup || state.authStatus.has_admin);
+  const errEl = $('zcms-auth-error');
+  if (errMsg) {
+    errEl.textContent = errMsg;
+    errEl.classList.remove('is-hidden');
+  } else {
+    errEl.classList.add('is-hidden');
+  }
+  overlay.classList.remove('is-hidden');
+}
+
+function hideAuthOverlay() {
+  $('zcms-auth-overlay')?.classList.add('is-hidden');
+  $('zcms-auth-error')?.classList.add('is-hidden');
+  if ($('auth-password')) $('auth-password').value = '';
+}
+
+function formatEpoch(sec) {
+  if (!sec) return 'Never';
+  return new Date(sec * 1000).toLocaleString();
+}
+
+function renderSecurity() {
+  const st = state.authStatus || {};
+  const statusEl = $('zcms-admin-account-status');
+  const setupBtn = $('zcms-open-setup-btn');
+  const secSignoutBtn = $('zcms-security-signout-btn');
+  const topSignoutBtn = $('zcms-signout-btn');
+  if (st.authenticated && st.user) {
+    statusEl.innerHTML = `Signed in as <strong>${escapeAttr(st.user.name)}</strong> (<code>${escapeAttr(st.user.email)}</code>) · Role: <code>${escapeAttr(st.user.role)}</code>`;
+    setupBtn?.classList.add('is-hidden');
+    secSignoutBtn?.classList.remove('is-hidden');
+    topSignoutBtn?.classList.remove('is-hidden');
+    $('zcms-change-pw-details')?.classList.remove('is-hidden');
+  } else if (st.has_admin) {
+    statusEl.textContent = 'Admin account configured. Sign in required for writes.';
+    setupBtn?.classList.add('is-hidden');
+    secSignoutBtn?.classList.add('is-hidden');
+    topSignoutBtn?.classList.add('is-hidden');
+    $('zcms-change-pw-details')?.classList.add('is-hidden');
+  } else {
+    statusEl.textContent = 'No admin account configured yet (running in open dev mode). Create a Super Admin to enforce browser login.';
+    setupBtn?.classList.remove('is-hidden');
+    secSignoutBtn?.classList.add('is-hidden');
+    topSignoutBtn?.classList.add('is-hidden');
+    $('zcms-change-pw-details')?.classList.add('is-hidden');
+  }
+
+  // Team members list (RBAC)
+  const users = state.users || [];
+  if ($('zcms-users-count')) $('zcms-users-count').textContent = `${users.length} user${users.length === 1 ? '' : 's'}`;
+  if ($('zcms-users-list')) {
+    $('zcms-users-list').innerHTML = users.map((u) => `<li class="zcms-row-between" style="cursor:default">
+      <div>
+        <strong>${escapeAttr(u.name)}</strong>
+        <div class="zcms-muted" style="font-size:12px">${escapeAttr(u.email)}</div>
+      </div>
+      <div class="zcms-btn-group">
+        <select data-user-role="${escapeAttr(u.email)}" aria-label="Role for ${escapeAttr(u.email)}">
+          <option value="super_admin" ${u.role === 'super_admin' ? 'selected' : ''}>Super Admin</option>
+          <option value="editor" ${u.role === 'editor' ? 'selected' : ''}>Editor</option>
+          <option value="author" ${u.role === 'author' ? 'selected' : ''}>Author</option>
+        </select>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-del-user="${escapeAttr(u.email)}">Remove</button>
+      </div>
+    </li>`).join('') || '<li class="zcms-muted">No admin users created yet.</li>';
+
+    $('zcms-users-list').querySelectorAll('select[data-user-role]').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        const res = await apiJson('/api/v1/users/role', {
+          method: 'POST',
+          body: JSON.stringify({ email: sel.dataset.userRole, role: sel.value })
+        });
+        if (res.status === 'ok') {
+          showToast(`Updated role for ${sel.dataset.userRole} to ${sel.value}`);
+          await refreshAll();
+        } else {
+          showToast(res.error || 'Could not update role');
+          await refreshAll();
+        }
+      });
+    });
+
+    $('zcms-users-list').querySelectorAll('button[data-del-user]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const res = await apiJson(`/api/v1/users?email=${encodeURIComponent(b.dataset.delUser)}`, { method: 'DELETE' });
+        if (res.status === 'ok') {
+          showToast('User removed');
+          await refreshAll();
+        } else {
+          showToast(res.error || 'Could not remove user');
+        }
+      });
+    });
+  }
+
+  const tokens = state.tokens || [];
+  if ($('zcms-tokens-count')) $('zcms-tokens-count').textContent = `${tokens.length} token${tokens.length === 1 ? '' : 's'}`;
+  if ($('zcms-tokens-list')) {
+    $('zcms-tokens-list').innerHTML = tokens.map((t) => {
+      const exp = t.expires_at_epoch_sec ? `Expires ${formatEpoch(t.expires_at_epoch_sec)}` : 'Never expires';
+      const perms = t.scope === 'custom' ? ` (${(t.permissions || []).join(', ')})` : '';
+      return `<li class="zcms-row-between" style="cursor:default">
+        <div>
+          <strong>${escapeAttr(t.name)}</strong> <span class="zcms-badge zcms-badge-subtle">${escapeAttr(t.scope)}</span>
+          <div class="zcms-muted" style="font-size:12px"><code>${escapeAttr(t.token_prefix)}…</code> · ${escapeAttr(exp)} · Last used: ${escapeAttr(formatEpoch(t.last_used_at_epoch_sec))}${escapeAttr(perms)}</div>
+          ${t.description ? `<div class="zcms-muted" style="font-size:12px">${escapeAttr(t.description)}</div>` : ''}
+        </div>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-del-tok="${escapeAttr(t.id)}">Revoke</button>
+      </li>`;
+    }).join('') || '<li class="zcms-muted">No API tokens created yet.</li>';
+
+    $('zcms-tokens-list').querySelectorAll('button[data-del-tok]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await apiJson(`/api/v1/tokens?id=${encodeURIComponent(b.dataset.delTok)}`, { method: 'DELETE' });
+        showToast('API token revoked');
+        await refreshAll();
+      });
+    });
+  }
+}
+
+function renderWebhookHeaderDrafts() {
+  const host = $('w-headers-list');
+  if (!host) return;
+  host.innerHTML = (state.webhookHeadersDraft || []).map((h, idx) => `
+    <div class="zcms-header-row">
+      <input type="text" value="${escapeAttr(h.key)}" placeholder="Header Name (e.g. X-API-Key)" data-wh-hk="${idx}">
+      <input type="text" value="${escapeAttr(h.value)}" placeholder="Header Value" data-wh-hv="${idx}">
+      <button type="button" class="zcms-btn zcms-btn-danger" data-wh-hdel="${idx}">×</button>
+    </div>
+  `).join('');
+  host.querySelectorAll('[data-wh-hk]').forEach((el) => {
+    el.addEventListener('input', () => { state.webhookHeadersDraft[Number(el.dataset.whHk)].key = el.value; });
+  });
+  host.querySelectorAll('[data-wh-hv]').forEach((el) => {
+    el.addEventListener('input', () => { state.webhookHeadersDraft[Number(el.dataset.whHv)].value = el.value; });
+  });
+  host.querySelectorAll('[data-wh-hdel]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.webhookHeadersDraft.splice(Number(el.dataset.whHdel), 1);
+      renderWebhookHeaderDrafts();
+    });
+  });
+}
+
+function escapeAttr(str = '') {
+  return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
+function setScoreBadge(label, level = 'ok') {
+  const el = $('zcms-seo-score');
+  el.textContent = label;
+  el.classList.remove('is-error', 'is-warning');
+  if (level === 'error') el.classList.add('is-error');
+  if (level === 'warning') el.classList.add('is-warning');
+}
+
+async function tryInitWasm() {
+  try {
+    const res = await fetch('/admin/cms_core.wasm');
+    if (!res.ok) return;
+    const bytes = await res.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    if (instance.exports.cms_render_and_audit && instance.exports.cms_alloc) {
+      state.wasm = instance.exports;
+      $('zcms-wasm-badge').textContent = 'Preview: Wasm Native';
+    }
+  } catch (_) {}
+}
+
+function runWasmPreview(entry, theme, layout, allEntries) {
+  if (!state.wasm) return null;
+  try {
+    const payload = JSON.stringify({
+      entry,
+      theme,
+      layout,
+      all_entries: allEntries,
+      site_url: window.location.origin,
+      site_name: layout?.brand_name || 'ZeeML CMS'
+    });
+    const enc = new TextEncoder().encode(payload);
+    const ptr = state.wasm.cms_alloc(enc.length);
+    new Uint8Array(state.wasm.memory.buffer, ptr, enc.length).set(enc);
+    const outLen = state.wasm.cms_render_and_audit(ptr, enc.length);
+    state.wasm.cms_free(ptr, enc.length);
+    if (!outLen) return null;
+    const outPtr = state.wasm.cms_last_output_ptr();
+    const outBytes = new Uint8Array(state.wasm.memory.buffer, outPtr, outLen);
+    return JSON.parse(new TextDecoder().decode(outBytes));
+  } catch (_) {
+    return null;
+  }
+}
+
+function defaultBlock(type) {
+  switch (type) {
+    case 'hero':
+      return { type: 'hero', heading: 'New Section Heading', subheading: 'Supports **bold**, *italic*, and [links](/).', cta_label: null, cta_href: null, align: 'left', image_src: null, image_alt: null };
+    case 'rich_text':
+      return { type: 'rich_text', heading: 'Section Title', heading_level: 2, paragraphs: ['Write clear prose with **bold**, *italic*, `code`, and [internal links](/).'] };
+    case 'feature_grid':
+      return { type: 'feature_grid', heading: 'Key Features', columns: 3, items: [{ title: 'Feature One', description: 'Concise benefit.' }] };
+    case 'pricing_table':
+      return { type: 'pricing_table', heading: 'Simple Pricing', tiers: [{ name: 'Starter', price: '$0', period: '/mo', badge: 'Free', highlighted: false, features: ['Dual-Mode SSR & API', 'Built-In SEO Linter'], cta_label: 'Start Free', cta_href: '/' }] };
+    case 'faq':
+      return { type: 'faq', heading: 'Frequently Asked Questions', items: [{ question: 'How does this work?', answer: 'It renders cleanly in pure Rust.' }] };
+    case 'comparison_table':
+      return { type: 'comparison_table', heading: 'Comparison', headers: ['Feature', 'Plan A', 'Plan B'], rows: [['Speed', 'Fast', 'Standard']] };
+    case 'callout':
+      return { type: 'callout', tone: 'tip', title: 'Pro Tip', body: 'Use internal links to eliminate orphan pages.' };
+    case 'code_block':
+      return { type: 'code_block', heading: 'Quickstart Command', language: 'bash', code: 'zeeml-cms init && zeeml-cms start' };
+    case 'post_list':
+      return { type: 'post_list', heading: 'Latest Articles', collection: 'posts', max_items: 6 };
+    case 'media_figure': {
+      const firstImg = state.media?.[0];
+      return {
+        type: 'media_figure',
+        src: firstImg?.url || '',
+        alt: firstImg?.alt || 'Descriptive image alt',
+        width: firstImg?.width || 1200,
+        height: firstImg?.height || 628,
+        caption: 'Image caption.'
+      };
+    }
+    case 'cta_banner':
+      return { type: 'cta_banner', heading: 'Ready to publish?', body: 'Ship fast pages.', button_label: 'Get Started', button_href: '/' };
+    case 'audio_embed':
+      return { type: 'audio_embed', title: 'Audio Edition', audio_url: null, duration_sec: null };
+    default:
+      return { type: 'rich_text', heading: 'Section', heading_level: 2, paragraphs: [''] };
+  }
+}
+
+function mediaOptionsHtml() {
+  return '<option value="">Select media...</option>' +
+    state.media.map((m) => `<option value="${escapeAttr(m.url)}" data-w="${m.width}" data-h="${m.height}" data-alt="${escapeAttr(m.alt)}">${escapeAttr(m.filename)} (${m.width}×${m.height})</option>`).join('');
+}
+
+function setDirty(dirty) {
+  state.isDirty = Boolean(dirty);
+  $('zcms-dirty-pill')?.classList.toggle('is-hidden', !state.isDirty);
+}
+
+function renderEntryList() {
+  const list = $('zcms-entry-list');
+  const q = ($('zcms-entry-search')?.value || '').trim().toLowerCase();
+  const statusFilter = $('zcms-entry-filter')?.value || 'all';
+  const filtered = state.entries.filter((e) => {
+    if (statusFilter !== 'all' && e.status !== statusFilter) return false;
+    if (q && !e.slug.toLowerCase().includes(q) && !e.seo.title.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  list.innerHTML = filtered.map((e) => {
+    const sel = state.activeEntry && state.activeEntry.slug === e.slug ? 'is-selected' : '';
+    return `<li class="${sel}" data-slug="${escapeAttr(e.slug)}">
+      <strong>${escapeAttr(e.seo.title)}</strong>
+      <div class="zcms-muted">${escapeAttr(e.slug)} · ${escapeAttr(e.status)}</div>
+    </li>`;
+  }).join('') || '<li class="zcms-muted">No matching entries.</li>';
+  list.querySelectorAll('li[data-slug]').forEach((li) => {
+    li.addEventListener('click', () => {
+      if (state.isDirty && state.activeEntry?.slug !== li.dataset.slug) {
+        if (!window.confirm('You have unsaved changes. Discard them and switch entries?')) return;
+      }
+      selectEntry(li.dataset.slug);
+    });
+  });
+
+  // Keep collections datalist synced for autocomplete
+  const cols = [...new Set(['pages', 'posts', 'docs', 'issues', ...state.entries.map((e) => e.collection).filter(Boolean)])];
+  const dl = $('zcms-collections-list');
+  if (dl) dl.innerHTML = cols.map((c) => `<option value="${escapeAttr(c)}"></option>`).join('');
+}
+
+async function loadRevisions(slug) {
+  const res = await apiJson(`/api/v1/revisions?slug=${encodeURIComponent(slug)}`);
+  const list = $('zcms-rev-list');
+  const revs = res.revisions || [];
+  list.innerHTML = revs.slice(0, 8).map((r) => `<li>
+    <div class="zcms-row-between" style="margin:0">
+      <span>Rev #${r.rev_id}</span>
+      <button type="button" class="zcms-btn" data-rev="${r.rev_id}">Restore</button>
+    </div>
+  </li>`).join('') || '<li class="zcms-muted">No saved revisions yet.</li>';
+
+  list.querySelectorAll('button[data-rev]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const out = await apiJson('/api/v1/revisions/restore', {
+        method: 'POST',
+        body: JSON.stringify({ rev_id: Number(btn.dataset.rev) })
+      });
+      if (out.status === 'ok') {
+        showToast(`Restored revision #${btn.dataset.rev}`);
+        await refreshAll(out.restored_slug);
+      }
+    });
+  });
+}
+
+function selectEntry(slug) {
+  const found = state.entries.find((e) => e.slug === slug);
+  if (!found) return;
+  state.activeEntry = JSON.parse(JSON.stringify(found));
+  state.originalSlug = found.slug;
+  setDirty(false);
+  $('f-slug').value = state.activeEntry.slug;
+  $('f-collection').value = state.activeEntry.collection;
+  $('f-status').value = state.activeEntry.status;
+  $('f-title').value = state.activeEntry.seo.title;
+  $('f-desc').value = state.activeEntry.seo.description;
+  $('f-robots').value = state.activeEntry.seo.robots || '';
+  $('f-author').value = state.activeEntry.author || '';
+  $('f-tags').value = (state.activeEntry.tags || []).join(', ');
+  $('f-og-image').value = state.activeEntry.seo.og_image || '';
+  $('f-og-alt').value = state.activeEntry.seo.og_image_alt || '';
+  $('f-excerpt').value = state.activeEntry.excerpt || '';
+  if ($('f-locale')) $('f-locale').value = state.activeEntry.locale || 'en';
+  if ($('f-tgroup')) $('f-tgroup').value = state.activeEntry.translation_group || '';
+  if ($('f-publish-at')) $('f-publish-at').value = (state.activeEntry.publish_at || '').slice(0, 16);
+  if ($('f-unpublish-at')) $('f-unpublish-at').value = (state.activeEntry.unpublish_at || '').slice(0, 16);
+  $('f-og-picker').innerHTML = mediaOptionsHtml();
+  $('zcms-editor-heading').textContent = `Editing ${state.activeEntry.slug}`;
+  if ($('zcms-open-current')) $('zcms-open-current').href = state.activeEntry.slug;
+  renderEntryList();
+  renderCustomFieldsEditor();
+  renderBlocksEditor();
+  loadRevisions(state.activeEntry.slug);
+  updatePreview();
+}
+
+function renderCustomFieldsEditor() {
+  const card = $('zcms-custom-fields-card');
+  const grid = $('zcms-custom-fields-grid');
+  if (!card || !grid || !state.activeEntry) return;
+  const col = ($('f-collection')?.value || state.activeEntry.collection || '').trim();
+  const schema = (state.schemas || []).find((s) => s.id === col);
+  if (!schema) {
+    card.classList.add('is-hidden');
+    return;
+  }
+  if (!state.activeEntry.custom_fields || typeof state.activeEntry.custom_fields !== 'object') {
+    state.activeEntry.custom_fields = {};
+  }
+  const cf = state.activeEntry.custom_fields;
+  $('zcms-custom-fields-title').textContent = `${schema.display_name} — Structured Fields`;
+  $('zcms-custom-fields-badge').textContent = `${schema.fields.length} field${schema.fields.length === 1 ? '' : 's'}`;
+  card.classList.remove('is-hidden');
+
+  grid.innerHTML = schema.fields.map((f) => {
+    const cond = f.condition;
+    if (cond && cond.field) {
+      const actual = cf[cond.field] === undefined || cf[cond.field] === null ? '' : String(cf[cond.field]);
+      if (actual.toLowerCase() !== String(cond.equals || '').trim().toLowerCase()) {
+        return '';
+      }
+    }
+    const val = cf[f.name] ?? '';
+    const badges = `${f.required ? ' *' : ''}${f.unique ? ' [Unique]' : ''}${f.private ? ' [Private]' : ''}${cond ? ` [If ${cond.field}=${cond.equals}]` : ''}`;
+    let inputHtml = `<input type="text" data-cf="${escapeAttr(f.name)}" data-cft="${escapeAttr(f.field_type)}" value="${escapeAttr(val)}">`;
+    if (f.field_type === 'long_text') {
+      inputHtml = `<textarea rows="2" data-cf="${escapeAttr(f.name)}" data-cft="long_text">${escapeAttr(val)}</textarea>`;
+    } else if (f.field_type === 'number') {
+      inputHtml = `<input type="number" step="any" data-cf="${escapeAttr(f.name)}" data-cft="number" value="${escapeAttr(val)}">`;
+    } else if (f.field_type === 'boolean') {
+      inputHtml = `<input type="checkbox" data-cf="${escapeAttr(f.name)}" data-cft="boolean" ${val === true ? 'checked' : ''}>`;
+    } else if (f.field_type === 'date') {
+      inputHtml = `<input type="date" data-cf="${escapeAttr(f.name)}" data-cft="date" value="${escapeAttr(val)}">`;
+    } else if (f.field_type === 'email') {
+      inputHtml = `<input type="email" data-cf="${escapeAttr(f.name)}" data-cft="email" value="${escapeAttr(val)}">`;
+    } else if (f.field_type === 'url') {
+      inputHtml = `<input type="url" data-cf="${escapeAttr(f.name)}" data-cft="url" value="${escapeAttr(val)}">`;
+    } else if (f.field_type === 'enum') {
+      const opts = (f.enum_options || []).map((o) => `<option value="${escapeAttr(o)}" ${val === o ? 'selected' : ''}>${escapeAttr(o)}</option>`).join('');
+      inputHtml = `<select data-cf="${escapeAttr(f.name)}" data-cft="enum"><option value="">Select...</option>${opts}</select>`;
+    } else if (f.field_type === 'relation') {
+      const targetCol = (f.relation_collection || '').trim();
+      const candidates = state.entries.filter((e) => !targetCol || e.collection === targetCol);
+      if (f.relation_many) {
+        const chosen = Array.isArray(val) ? val : [];
+        inputHtml = `<div class="zcms-check-grid" data-cf-many="${escapeAttr(f.name)}">${candidates.map((c) => `<label><input type="checkbox" value="${escapeAttr(c.slug)}" ${chosen.includes(c.slug) ? 'checked' : ''}> ${escapeAttr(c.seo.title)} (${escapeAttr(c.slug)})</label>`).join('') || '<span class="zcms-muted">No target entries yet</span>'}</div>`;
+      } else {
+        const opts = candidates.map((c) => `<option value="${escapeAttr(c.slug)}" ${val === c.slug ? 'selected' : ''}>${escapeAttr(c.seo.title)} (${escapeAttr(c.slug)})</option>`).join('');
+        inputHtml = `<select data-cf="${escapeAttr(f.name)}" data-cft="relation"><option value="">Select related entry...</option>${opts}</select>`;
+      }
+    } else if (f.field_type === 'component') {
+      const comp = (state.components || []).find((c) => c.id === f.component_id);
+      const obj = (val && typeof val === 'object') ? val : {};
+      inputHtml = comp
+        ? `<div class="zcms-schema-field-row" data-cf-comp="${escapeAttr(f.name)}">${comp.fields.map((sub) => `<label>${escapeAttr(sub.label)}${sub.required ? ' *' : ''} <input type="text" data-sub-k="${escapeAttr(sub.name)}" value="${escapeAttr(obj[sub.name] ?? '')}"></label>`).join('')}</div>`
+        : `<span class="zcms-muted">Component '${escapeAttr(f.component_id || '')}' not found</span>`;
+    } else if (f.field_type === 'dynamic_zone') {
+      const arr = Array.isArray(val) ? val : [];
+      const allowed = (f.allowed_components && f.allowed_components.length) ? f.allowed_components : (state.components || []).map((c) => c.id);
+      inputHtml = `<div class="zcms-schema-field-row" data-cf-dz="${escapeAttr(f.name)}">
+        <div class="zcms-btn-group"><select data-dz-pick="${escapeAttr(f.name)}">${allowed.map((id) => `<option value="${escapeAttr(id)}">${escapeAttr(id)}</option>`).join('')}</select><button type="button" class="zcms-btn" data-dz-add="${escapeAttr(f.name)}">+ Add Block</button></div>
+        ${arr.map((blk, i) => `<div class="zcms-row-between" style="font-size:12px"><code>${escapeAttr(blk.component)}</code><span>${escapeAttr(JSON.stringify(blk.data || {}))}</span><button type="button" class="zcms-btn zcms-btn-danger" data-dz-del="${escapeAttr(f.name)}" data-dz-i="${i}">×</button></div>`).join('') || '<span class="zcms-muted">Empty dynamic zone</span>'}
+      </div>`;
+    }
+    return `<label class="${f.field_type === 'long_text' || f.field_type === 'component' || f.field_type === 'dynamic_zone' || (f.field_type === 'relation' && f.relation_many) ? 'zcms-span-2' : ''}">${escapeAttr(f.label)}${escapeAttr(badges)} ${inputHtml}</label>`;
+  }).join('');
+
+  grid.querySelectorAll('[data-cf-comp]').forEach((wrap) => {
+    const key = wrap.dataset.cfComp;
+    wrap.querySelectorAll('[data-sub-k]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        if (!state.activeEntry.custom_fields[key] || typeof state.activeEntry.custom_fields[key] !== 'object') {
+          state.activeEntry.custom_fields[key] = {};
+        }
+        state.activeEntry.custom_fields[key][inp.dataset.subK] = inp.value;
+        setDirty(true);
+      });
+    });
+  });
+
+  grid.querySelectorAll('[data-dz-add]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.dzAdd;
+      const cid = grid.querySelector(`[data-dz-pick="${key}"]`)?.value;
+      if (!cid) return;
+      if (!Array.isArray(state.activeEntry.custom_fields[key])) state.activeEntry.custom_fields[key] = [];
+      state.activeEntry.custom_fields[key].push({ component: cid, data: {} });
+      setDirty(true);
+      renderCustomFieldsEditor();
+    });
+  });
+  grid.querySelectorAll('[data-dz-del]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.dzDel;
+      const i = Number(btn.dataset.dzI);
+      if (Array.isArray(state.activeEntry.custom_fields[key])) {
+        state.activeEntry.custom_fields[key].splice(i, 1);
+        setDirty(true);
+        renderCustomFieldsEditor();
+      }
+    });
+  });
+
+  grid.querySelectorAll('[data-cf-many]').forEach((wrap) => {
+    const key = wrap.dataset.cfMany;
+    wrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        state.activeEntry.custom_fields[key] = [...wrap.querySelectorAll('input[type="checkbox"]:checked')].map((x) => x.value);
+        setDirty(true);
+      });
+    });
+  });
+
+  grid.querySelectorAll('[data-cf]').forEach((el) => {
+    const evt = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      const key = el.dataset.cf;
+      const ft = el.dataset.cft;
+      if (ft === 'boolean') {
+        state.activeEntry.custom_fields[key] = el.checked;
+        setDirty(true);
+        renderCustomFieldsEditor();
+      } else if (ft === 'number') {
+        state.activeEntry.custom_fields[key] = el.value === '' ? null : Number(el.value);
+        setDirty(true);
+      } else {
+        state.activeEntry.custom_fields[key] = el.value;
+        setDirty(true);
+        if (ft === 'enum') renderCustomFieldsEditor();
+      }
+    });
+  });
+}
+
+function renderHome() {
+  if (!$('zcms-home-kpis')) return;
+  const published = state.entries.filter((e) => e.status === 'published').length;
+  const drafts = state.entries.filter((e) => e.status === 'draft').length;
+  const score = state.siteHealth?.overall_score ?? '--';
+  const hits = state.crawlerPulse?.total_crawler_hits ?? 0;
+  $('zcms-home-kpis').innerHTML = [
+    ['Published Pages', String(published)],
+    ['Drafts', String(drafts)],
+    ['Site Health', `${score}/100`],
+    ['Crawler Hits', String(hits)],
+    ['Media Assets', String(state.media.length)],
+    ['Content Types', String(state.schemas.length)]
+  ].map(([k, v]) => `<div class="zcms-kpi"><span>${k}</span><strong>${v}</strong></div>`).join('');
+
+  const checks = [
+    { done: Boolean(state.authStatus.has_admin), label: 'Secure dashboard with a Super Admin account', tab: 'security', cta: 'Setup Admin' },
+    { done: Boolean(state.layout && (state.layout.brand_name !== 'ZeeML CMS' || (state.layout.nav_links || []).length > 1)), label: 'Customize site brand name & global navigation', tab: 'layout', cta: 'Edit Nav' },
+    { done: state.entries.length > 1, label: 'Create and publish a second content page', tab: 'editor', cta: 'Open Editor' },
+    { done: state.schemas.length > 0, label: 'Define a custom Content-Type schema', tab: 'schemas', cta: 'Build Schema' },
+    { done: Boolean(state.webhooks.length > 0 || state.integrations?.ga4_id || state.integrations?.plausible_domain), label: 'Connect analytics or an outbound webhook', tab: 'integrations', cta: 'Connect' },
+    { done: state.tokens.length > 0, label: 'Issue a scoped API token for headless apps', tab: 'security', cta: 'Create Token' }
+  ];
+  const doneCount = checks.filter((c) => c.done).length;
+  $('zcms-checklist-progress').textContent = `${doneCount} / ${checks.length} complete`;
+  $('zcms-home-checklist').innerHTML = checks.map((c) => `<li class="zcms-row-between" style="cursor:default">
+    <span class="${c.done ? 'zcms-check-done' : 'zcms-check-todo'}">${c.done ? '✓' : '○'} ${escapeAttr(c.label)}</span>
+    <button type="button" class="zcms-btn" data-jump-tab="${c.tab}">${c.cta}</button>
+  </li>`).join('');
+
+  $('zcms-home-recent').innerHTML = state.entries.slice(0, 8).map((e) => `<li class="zcms-row-between" style="cursor:default">
+    <div>
+      <strong>${escapeAttr(e.seo.title)}</strong>
+      <div class="zcms-muted" style="font-size:12px"><code>${escapeAttr(e.slug)}</code> · ${escapeAttr(e.collection)} · ${escapeAttr(e.status)}</div>
+    </div>
+    <div class="zcms-btn-group">
+      <button type="button" class="zcms-btn" data-home-edit="${escapeAttr(e.slug)}">Edit</button>
+      <a href="${escapeAttr(e.slug)}" target="_blank" rel="noopener" class="zcms-btn zcms-btn-ghost">Open ↗</a>
+    </div>
+  </li>`).join('');
+
+  $('zcms-home-checklist').querySelectorAll('button[data-jump-tab]').forEach((b) => {
+    b.addEventListener('click', () => document.querySelector(`.zcms-tab[data-tab="${b.dataset.jumpTab}"]`)?.click());
+  });
+  $('zcms-home-recent').querySelectorAll('button[data-home-edit]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.querySelector('.zcms-tab[data-tab="editor"]')?.click();
+      selectEntry(b.dataset.homeEdit);
+    });
+  });
+}
+
+function renderSchemaFieldsDraft() {
+  const host = $('sc-fields-draft');
+  if (!host) return;
+  host.innerHTML = (state.schemaFieldsDraft || []).map((f, idx) => `
+    <div class="zcms-schema-field-row" data-sf-idx="${idx}">
+      <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr 1fr auto;gap:.45rem">
+        <input type="text" placeholder="field_name" value="${escapeAttr(f.name)}" data-sf-k="name" aria-label="Field name">
+        <input type="text" placeholder="Display Label" value="${escapeAttr(f.label)}" data-sf-k="label" aria-label="Field label">
+        <select data-sf-k="field_type" aria-label="Field type">
+          ${['text', 'long_text', 'number', 'boolean', 'email', 'url', 'date', 'enum', 'uid', 'relation', 'component', 'dynamic_zone'].map((t) => `<option value="${t}" ${f.field_type === t ? 'selected' : ''}>${t}</option>`).join('')}
+        </select>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-sf-del="${idx}">×</button>
+      </div>
+      <div class="zcms-btn-group" style="font-size:12px">
+        <label style="flex-direction:row;align-items:center;gap:.3rem"><input type="checkbox" data-sf-cb="required" ${f.required ? 'checked' : ''}> Required</label>
+        <label style="flex-direction:row;align-items:center;gap:.3rem"><input type="checkbox" data-sf-cb="unique" ${f.unique ? 'checked' : ''}> Unique</label>
+        <label style="flex-direction:row;align-items:center;gap:.3rem"><input type="checkbox" data-sf-cb="private" ${f.private ? 'checked' : ''}> Private (hidden from public API)</label>
+      </div>
+      ${f.field_type === 'enum' ? `<input type="text" placeholder="Enum options (comma-separated, e.g. free, pro, enterprise)" value="${escapeAttr((f.enum_options || []).join(', '))}" data-sf-enum="${idx}">` : ''}
+      ${f.field_type === 'relation' ? `<div class="zcms-btn-group"><input type="text" style="flex:1" placeholder="Target collection (e.g. authors)" value="${escapeAttr(f.relation_collection || '')}" data-sf-relcol="${idx}"><label style="flex-direction:row;align-items:center;gap:.3rem;font-size:12px"><input type="checkbox" data-sf-cb="relation_many" ${f.relation_many ? 'checked' : ''}> Many (1:N / N:M)</label></div>` : ''}
+      ${f.field_type === 'component' ? `<input type="text" placeholder="Component ID (e.g. author_bio)" value="${escapeAttr(f.component_id || '')}" data-sf-compid="${idx}">` : ''}
+      ${f.field_type === 'dynamic_zone' ? `<input type="text" placeholder="Allowed component IDs (comma-separated, blank = all)" value="${escapeAttr((f.allowed_components || []).join(', '))}" data-sf-dz="${idx}">` : ''}
+      <div class="zcms-btn-group" style="font-size:12px">
+        <span class="zcms-muted">Show only if:</span>
+        <input type="text" style="max-width:130px" placeholder="sibling_field" value="${escapeAttr(f.condition?.field || '')}" data-sf-cond-f="${idx}">
+        <span>=</span>
+        <input type="text" style="max-width:110px" placeholder="true" value="${escapeAttr(f.condition?.equals || '')}" data-sf-cond-v="${idx}">
+      </div>
+    </div>
+  `).join('');
+
+  host.querySelectorAll('[data-sf-k]').forEach((el) => {
+    const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      const idx = Number(el.closest('[data-sf-idx]').dataset.sfIdx);
+      state.schemaFieldsDraft[idx][el.dataset.sfK] = el.value;
+      if (el.dataset.sfK === 'field_type') renderSchemaFieldsDraft();
+    });
+  });
+  host.querySelectorAll('[data-sf-cb]').forEach((el) => {
+    el.addEventListener('change', () => {
+      const idx = Number(el.closest('[data-sf-idx]').dataset.sfIdx);
+      state.schemaFieldsDraft[idx][el.dataset.sfCb] = el.checked;
+    });
+  });
+  host.querySelectorAll('[data-sf-enum]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.dataset.sfEnum);
+      state.schemaFieldsDraft[idx].enum_options = el.value.split(',').map((s) => s.trim()).filter(Boolean);
+    });
+  });
+  host.querySelectorAll('[data-sf-relcol]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.dataset.sfRelcol);
+      state.schemaFieldsDraft[idx].relation_collection = el.value.trim();
+    });
+  });
+  host.querySelectorAll('[data-sf-compid]').forEach((el) => {
+    el.addEventListener('input', () => {
+      state.schemaFieldsDraft[Number(el.dataset.sfCompid)].component_id = el.value.trim();
+    });
+  });
+  host.querySelectorAll('[data-sf-dz]').forEach((el) => {
+    el.addEventListener('input', () => {
+      state.schemaFieldsDraft[Number(el.dataset.sfDz)].allowed_components = el.value.split(',').map((s) => s.trim()).filter(Boolean);
+    });
+  });
+  host.querySelectorAll('[data-sf-cond-f]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.dataset.sfCondF);
+      const eq = host.querySelector(`[data-sf-cond-v="${idx}"]`)?.value.trim() || '';
+      state.schemaFieldsDraft[idx].condition = el.value.trim() ? { field: el.value.trim(), equals: eq } : null;
+    });
+  });
+  host.querySelectorAll('[data-sf-cond-v]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.dataset.sfCondV);
+      const fld = host.querySelector(`[data-sf-cond-f="${idx}"]`)?.value.trim() || '';
+      state.schemaFieldsDraft[idx].condition = fld ? { field: fld, equals: el.value.trim() } : null;
+    });
+  });
+  host.querySelectorAll('[data-sf-del]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.schemaFieldsDraft.splice(Number(btn.dataset.sfDel), 1);
+      renderSchemaFieldsDraft();
+    });
+  });
+}
+
+function renderSchemas() {
+  renderSchemaFieldsDraft();
+  const list = $('zcms-schemas-list');
+  if (!list) return;
+  const schemas = state.schemas || [];
+  if ($('zcms-schemas-count')) $('zcms-schemas-count').textContent = `${schemas.length} type${schemas.length === 1 ? '' : 's'}`;
+  list.innerHTML = schemas.map((s) => `<li class="zcms-row-between" style="cursor:default">
+    <div>
+      <strong>${escapeAttr(s.display_name)}</strong> <code>${escapeAttr(s.id)}</code> ${s.is_single_type ? '<span class="zcms-badge zcms-badge-subtle">Single Type</span>' : ''}
+      <div class="zcms-muted" style="font-size:12px">${s.fields.map((f) => `${f.name}:${f.field_type}${f.required ? '*' : ''}${f.private ? '(priv)' : ''}`).join(' · ')}</div>
+    </div>
+    <div class="zcms-btn-group">
+      <button type="button" class="zcms-btn" data-edit-sc="${escapeAttr(s.id)}">Edit</button>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-del-sc="${escapeAttr(s.id)}">Delete</button>
+    </div>
+  </li>`).join('') || '<li class="zcms-muted">No custom content types defined yet. Create one on the left (e.g. products or authors).</li>';
+
+  list.querySelectorAll('button[data-edit-sc]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const sc = schemas.find((x) => x.id === b.dataset.editSc);
+      if (!sc) return;
+      $('sc-id').value = sc.id;
+      $('sc-name').value = sc.display_name;
+      $('sc-desc').value = sc.description || '';
+      if ($('sc-single')) $('sc-single').checked = Boolean(sc.is_single_type);
+      state.schemaFieldsDraft = JSON.parse(JSON.stringify(sc.fields || []));
+      renderSchemaFieldsDraft();
+    });
+  });
+  list.querySelectorAll('button[data-del-sc]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await apiJson(`/api/v1/schemas?id=${encodeURIComponent(b.dataset.delSc)}`, { method: 'DELETE' });
+      showToast('Content type deleted');
+      await refreshAll();
+    });
+  });
+  renderComponents();
+}
+
+function renderComponents() {
+  const host = $('comp-fields-draft');
+  if (host) {
+    host.innerHTML = (state.compFieldsDraft || []).map((f, idx) => `<div class="zcms-header-row">
+      <input type="text" placeholder="field_name" value="${escapeAttr(f.name)}" data-cf-n="${idx}">
+      <input type="text" placeholder="Label" value="${escapeAttr(f.label)}" data-cf-l="${idx}">
+      <button type="button" class="zcms-btn zcms-btn-danger" data-cf-d="${idx}">×</button>
+    </div>`).join('');
+    host.querySelectorAll('[data-cf-n]').forEach((el) => el.addEventListener('input', () => { state.compFieldsDraft[Number(el.dataset.cfN)].name = el.value.trim().toLowerCase(); }));
+    host.querySelectorAll('[data-cf-l]').forEach((el) => el.addEventListener('input', () => { state.compFieldsDraft[Number(el.dataset.cfL)].label = el.value; }));
+    host.querySelectorAll('[data-cf-d]').forEach((el) => el.addEventListener('click', () => { state.compFieldsDraft.splice(Number(el.dataset.cfD), 1); renderComponents(); }));
+  }
+  const comps = state.components || [];
+  if ($('zcms-components-count')) $('zcms-components-count').textContent = `${comps.length} component${comps.length === 1 ? '' : 's'}`;
+  if ($('zcms-components-list')) {
+    $('zcms-components-list').innerHTML = comps.map((c) => `<li class="zcms-row-between" style="cursor:default">
+      <div><strong>${escapeAttr(c.display_name)}</strong> <code>${escapeAttr(c.id)}</code><div class="zcms-muted" style="font-size:12px">${c.fields.map((f) => f.name).join(', ')}</div></div>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-del-comp="${escapeAttr(c.id)}">Delete</button>
+    </li>`).join('') || '<li class="zcms-muted">No reusable components defined yet.</li>';
+    $('zcms-components-list').querySelectorAll('button[data-del-comp]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await apiJson(`/api/v1/components?id=${encodeURIComponent(b.dataset.delComp)}`, { method: 'DELETE' });
+        showToast('Component deleted');
+        await refreshAll();
+      });
+    });
+  }
+}
+
+function renderCropPreview(url) {
+  const canvas = $('mm-crop-canvas');
+  if (!canvas || !url) return;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    const aspect = $('mm-crop-aspect')?.value || 'free';
+    let sw = img.naturalWidth, sh = img.naturalHeight, sx = 0, sy = 0;
+    if (aspect === '16:9') {
+      const target = 16 / 9;
+      if (sw / sh > target) { const nw = Math.round(sh * target); sx = Math.round((sw - nw) / 2); sw = nw; }
+      else { const nh = Math.round(sw / target); sy = Math.round((sh - nh) / 2); sh = nh; }
+    } else if (aspect === '1:1') {
+      const s = Math.min(sw, sh); sx = Math.round((sw - s) / 2); sy = Math.round((sh - s) / 2); sw = s; sh = s;
+    } else if (aspect === '4:3') {
+      const target = 4 / 3;
+      if (sw / sh > target) { const nw = Math.round(sh * target); sx = Math.round((sw - nw) / 2); sw = nw; }
+      else { const nh = Math.round(sw / target); sy = Math.round((sh - nh) / 2); sh = nh; }
+    }
+    canvas.width = sw;
+    canvas.height = sh;
+    canvas.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+  };
+  img.src = url;
+}
+
+function renderP3Settings() {
+  const p = state.publicPolicy || {};
+  if ($('pub-entries')) $('pub-entries').checked = p.entries_read !== false;
+  if ($('pub-media')) $('pub-media').checked = p.media_read !== false;
+  if ($('pub-theme')) $('pub-theme').checked = p.theme_layout_read !== false;
+  if ($('pub-schemas')) $('pub-schemas').checked = p.schemas_read !== false;
+  if ($('pub-seo')) $('pub-seo').checked = p.seo_read !== false;
+  if ($('pub-forms')) $('pub-forms').checked = p.forms_submit !== false;
+  const s = state.smtpConfig || {};
+  if ($('smtp-host')) $('smtp-host').value = s.host || '';
+  if ($('smtp-port')) $('smtp-port').value = s.port || 587;
+  if ($('smtp-user')) $('smtp-user').value = s.username || '';
+  if ($('smtp-from-email')) $('smtp-from-email').value = s.from_email || '';
+  if ($('smtp-from-name')) $('smtp-from-name').value = s.from_name || 'ZeeML CMS';
+  if ($('smtp-tls')) $('smtp-tls').checked = s.use_tls !== false;
+}
+
+function renderContentTable() {
+  const tbody = $('cm-table-body');
+  if (!tbody) return;
+  const cols = Array.from(new Set(['pages', 'posts', ...state.entries.map((e) => e.collection), ...state.schemas.map((s) => s.id)])).sort();
+  const locales = Array.from(new Set(['en', ...state.entries.map((e) => e.locale || 'en')])).sort();
+  const colSel = $('cm-col-filter');
+  if (colSel) {
+    const prev = colSel.value || 'all';
+    colSel.innerHTML = '<option value="all">All Collections</option>' + cols.map((c) => `<option value="${escapeAttr(c)}" ${prev === c ? 'selected' : ''}>${escapeAttr(c)}</option>`).join('');
+  }
+  const locSel = $('cm-locale-filter');
+  if (locSel) {
+    const prev = locSel.value || 'all';
+    locSel.innerHTML = '<option value="all">All Locales</option>' + locales.map((l) => `<option value="${escapeAttr(l)}" ${prev === l ? 'selected' : ''}>${escapeAttr(l)}</option>`).join('');
+  }
+
+  const q = ($('cm-search')?.value || '').trim().toLowerCase();
+  const colF = colSel?.value || 'all';
+  const stF = $('cm-status-filter')?.value || 'all';
+  const locF = locSel?.value || 'all';
+  const sortBy = $('cm-sort')?.value || 'updated_desc';
+  const pageSize = Number($('cm-page-size')?.value || 25);
+
+  let rows = state.entries.filter((e) => {
+    if (colF !== 'all' && e.collection !== colF) return false;
+    if (stF !== 'all' && e.status !== stF) return false;
+    if (locF !== 'all' && (e.locale || 'en') !== locF) return false;
+    if (q && !e.slug.toLowerCase().includes(q) && !e.seo.title.toLowerCase().includes(q) && !(e.tags || []).join(' ').toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if (sortBy === 'title_asc') rows.sort((a, b) => a.seo.title.localeCompare(b.seo.title));
+  else if (sortBy === 'slug_asc') rows.sort((a, b) => a.slug.localeCompare(b.slug));
+  else rows.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  if (state.cmPage > totalPages) state.cmPage = totalPages;
+  const start = (state.cmPage - 1) * pageSize;
+  const pageRows = rows.slice(start, start + pageSize);
+
+  Object.entries(state.cmVisibleCols).forEach(([k, vis]) => {
+    const th = document.querySelector(`[data-cm-th="${k}"]`);
+    if (th) th.classList.toggle('is-hidden', !vis);
+  });
+
+  tbody.innerHTML = pageRows.map((e) => {
+    const sched = e.publish_at ? `Pub: ${e.publish_at.slice(0, 16)}` : (e.unpublish_at ? `Unpub: ${e.unpublish_at.slice(0, 16)}` : '—');
+    const checked = state.cmSelected.has(e.slug) ? 'checked' : '';
+    return `<tr>
+      <td><input type="checkbox" data-cm-chk="${escapeAttr(e.slug)}" ${checked} aria-label="Select ${escapeAttr(e.slug)}"></td>
+      <td><code>${escapeAttr(e.slug)}</code></td>
+      <td><strong>${escapeAttr(e.seo.title)}</strong>${e.translation_group ? ` <span class="zcms-badge zcms-badge-subtle">i18n:${escapeAttr(e.translation_group)}</span>` : ''}</td>
+      <td class="${state.cmVisibleCols.collection ? '' : 'is-hidden'}">${escapeAttr(e.collection)}</td>
+      <td class="${state.cmVisibleCols.locale ? '' : 'is-hidden'}"><code>${escapeAttr(e.locale || 'en')}</code></td>
+      <td class="${state.cmVisibleCols.status ? '' : 'is-hidden'}"><span class="zcms-badge ${e.status === 'published' ? 'zcms-badge-ok' : 'zcms-badge-subtle'}">${escapeAttr(e.status)}</span></td>
+      <td class="${state.cmVisibleCols.schedule ? '' : 'is-hidden'} zcms-muted" style="font-size:12px">${escapeAttr(sched)}</td>
+      <td class="${state.cmVisibleCols.updated ? '' : 'is-hidden'} zcms-muted" style="font-size:12px">${escapeAttr((e.updated_at || '').slice(0, 16).replace('T', ' '))}</td>
+      <td><div class="zcms-btn-group">
+        <button type="button" class="zcms-btn" data-cm-edit="${escapeAttr(e.slug)}">Edit</button>
+        <a href="${escapeAttr(e.slug)}" target="_blank" rel="noopener" class="zcms-btn zcms-btn-ghost">↗</a>
+      </div></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="9" class="zcms-muted">No entries match current filters.</td></tr>';
+
+  $('cm-page-info').textContent = `Showing ${pageRows.length} of ${rows.length} entries (Page ${state.cmPage} / ${totalPages})`;
+  $('cm-prev-page').disabled = state.cmPage <= 1;
+  $('cm-next-page').disabled = state.cmPage >= totalPages;
+
+  const updateBulkBar = () => {
+    const n = state.cmSelected.size;
+    $('cm-bulk-bar')?.classList.toggle('is-hidden', n === 0);
+    if ($('cm-selected-count')) $('cm-selected-count').textContent = `${n} selected`;
+  };
+  updateBulkBar();
+
+  tbody.querySelectorAll('input[data-cm-chk]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      if (cb.checked) state.cmSelected.add(cb.dataset.cmChk);
+      else state.cmSelected.delete(cb.dataset.cmChk);
+      updateBulkBar();
+    });
+  });
+  tbody.querySelectorAll('button[data-cm-edit]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.querySelector('.zcms-tab[data-tab="editor"]')?.click();
+      selectEntry(b.dataset.cmEdit);
+    });
+  });
+}
+
+function renderBlockFieldsHtml(b) {
+  if (b.type === 'hero') {
+    return `
+      <label>Heading (H1) <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+      <label>Subheading (inline Markdown supported) <textarea data-k="subheading" rows="2">${escapeAttr(b.subheading)}</textarea></label>
+      <div class="zcms-meta-grid">
+        <label>Alignment <select data-k="align"><option value="left" ${b.align !== 'center' ? 'selected' : ''}>Left</option><option value="center" ${b.align === 'center' ? 'selected' : ''}>Centered</option></select></label>
+        <label>CTA Label <input data-k="cta_label" value="${escapeAttr(b.cta_label || '')}"></label>
+        <label>CTA Link <input data-k="cta_href" value="${escapeAttr(b.cta_href || '')}"></label>
+      </div>
+      <div class="zcms-meta-grid">
+        <label>Split Image URL <input data-k="image_src" value="${escapeAttr(b.image_src || '')}"></label>
+        <label>Pick Media <select data-pick="hero_img">${mediaOptionsHtml()}</select></label>
+        <label>Split Image Alt <input data-k="image_alt" value="${escapeAttr(b.image_alt || '')}"></label>
+      </div>`;
+  }
+  if (b.type === 'rich_text') {
+    return `
+      <div class="zcms-meta-grid">
+        <label style="grid-column:span 2">Section Heading <input data-k="heading" value="${escapeAttr(b.heading || '')}"></label>
+        <label>Level <select data-k="heading_level"><option value="2" ${b.heading_level === 2 ? 'selected' : ''}>H2</option><option value="3" ${b.heading_level === 3 ? 'selected' : ''}>H3</option><option value="4" ${b.heading_level === 4 ? 'selected' : ''}>H4</option></select></label>
+      </div>
+      <label>Paragraphs (blank line separates paragraphs; supports **bold**, *italic*, \`code\`, [links](/slug), - bullets, &gt; quotes)
+        <textarea data-k="paragraphs" rows="4">${escapeAttr((b.paragraphs || []).join('\n\n'))}</textarea>
+      </label>`;
+  }
+  if (b.type === 'feature_grid') {
+    const itemsHtml = (b.items || []).map((it, ii) => `<div class="zcms-subcard" data-sub="${ii}">
+      <div class="zcms-meta-grid">
+        <label>Title <input data-subk="title" value="${escapeAttr(it.title)}"></label>
+        <label style="grid-column:span 2">Description <input data-subk="description" value="${escapeAttr(it.description)}"></label>
+      </div>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-subact="rm-item">Remove</button>
+    </div>`).join('');
+    return `
+      <div class="zcms-meta-grid">
+        <label style="grid-column:span 2">Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+        <label>Columns <select data-k="columns"><option value="2" ${b.columns === 2 ? 'selected' : ''}>2 Columns</option><option value="3" ${!b.columns || b.columns === 3 ? 'selected' : ''}>3 Columns</option><option value="4" ${b.columns === 4 ? 'selected' : ''}>4 Columns</option></select></label>
+      </div>
+      ${itemsHtml}
+      <button type="button" class="zcms-btn" data-subact="add-feature">+ Add Feature</button>`;
+  }
+  if (b.type === 'faq') {
+    const itemsHtml = (b.items || []).map((it, ii) => `<div class="zcms-subcard" data-sub="${ii}">
+      <label>Question <input data-subk="question" value="${escapeAttr(it.question)}"></label>
+      <label>Answer <textarea data-subk="answer" rows="2">${escapeAttr(it.answer)}</textarea></label>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-subact="rm-item">Remove</button>
+    </div>`).join('');
+    return `
+      <label>Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+      ${itemsHtml}
+      <button type="button" class="zcms-btn" data-subact="add-faq">+ Add Question</button>`;
+  }
+  if (b.type === 'comparison_table') {
+    const rowsHtml = (b.rows || []).map((row, ri) => `<div class="zcms-row-between" data-sub="${ri}">
+      <input style="flex:1" data-subk="row" value="${escapeAttr(row.join(' | '))}" placeholder="Cell 1 | Cell 2 | Cell 3">
+      <button type="button" class="zcms-btn zcms-btn-danger" data-subact="rm-row">✕</button>
+    </div>`).join('');
+    return `
+      <label>Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+      <label>Column Headers (pipe-separated) <input data-k="headers" value="${escapeAttr((b.headers || []).join(' | '))}"></label>
+      ${rowsHtml}
+      <button type="button" class="zcms-btn" data-subact="add-row">+ Add Row</button>`;
+  }
+  if (b.type === 'pricing_table') {
+    const tiersHtml = (b.tiers || []).map((t, ti) => `<div class="zcms-subcard" data-sub="${ti}">
+      <div class="zcms-meta-grid">
+        <label>Tier Name <input data-subk="name" value="${escapeAttr(t.name)}"></label>
+        <label>Price <input data-subk="price" value="${escapeAttr(t.price)}"></label>
+        <label>Period <input data-subk="period" value="${escapeAttr(t.period || '')}"></label>
+        <label>Badge <input data-subk="badge" value="${escapeAttr(t.badge || '')}"></label>
+        <label>CTA Label <input data-subk="cta_label" value="${escapeAttr(t.cta_label || '')}"></label>
+        <label>CTA Link <input data-subk="cta_href" value="${escapeAttr(t.cta_href || '')}"></label>
+      </div>
+      <label>Features (one per line) <textarea data-subk="features" rows="3">${escapeAttr((t.features || []).join('\n'))}</textarea></label>
+      <div class="zcms-row-between" style="margin-top:.35rem">
+        <label style="flex-direction:row;align-items:center"><input type="checkbox" data-subk="highlighted" ${t.highlighted ? 'checked' : ''}> Highlight Tier</label>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-subact="rm-tier">Remove Tier</button>
+      </div>
+    </div>`).join('');
+    return `
+      <label>Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+      ${tiersHtml}
+      <button type="button" class="zcms-btn" data-subact="add-tier">+ Add Pricing Tier</button>`;
+  }
+  if (b.type === 'callout') {
+    return `
+      <div class="zcms-meta-grid">
+        <label>Tone <select data-k="tone"><option value="info" ${b.tone === 'info' ? 'selected' : ''}>Info</option><option value="tip" ${b.tone === 'tip' ? 'selected' : ''}>Tip</option><option value="warning" ${b.tone === 'warning' ? 'selected' : ''}>Warning</option></select></label>
+        <label style="grid-column:span 2">Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
+      </div>
+      <label>Body <textarea data-k="body" rows="2">${escapeAttr(b.body)}</textarea></label>`;
+  }
+  if (b.type === 'code_block') {
+    return `
+      <div class="zcms-meta-grid">
+        <label style="grid-column:span 2">Heading <input data-k="heading" value="${escapeAttr(b.heading || '')}"></label>
+        <label>Language <input data-k="language" value="${escapeAttr(b.language)}"></label>
+      </div>
+      <label>Code <textarea data-k="code" rows="4" style="font-family:monospace">${escapeAttr(b.code)}</textarea></label>`;
+  }
+  if (b.type === 'post_list') {
+    return `
+      <div class="zcms-meta-grid">
+        <label>Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+        <label>Collection (* for all) <input data-k="collection" list="zcms-collections-list" value="${escapeAttr(b.collection)}"></label>
+        <label>Max Items <input type="number" data-k="max_items" value="${b.max_items || 6}" min="1" max="50"></label>
+      </div>`;
+  }
+  if (b.type === 'media_figure') {
+    return `
+      <label>Pick from Media Library <select data-pick="figure_img">${mediaOptionsHtml()}</select></label>
+      <label>Image URL <input data-k="src" value="${escapeAttr(b.src)}" placeholder="Upload an image in Media tab or paste /media/..."></label>
+      <label>Alt Text <input data-k="alt" value="${escapeAttr(b.alt)}"></label>
+      <label>Caption <input data-k="caption" value="${escapeAttr(b.caption)}"></label>
+      <div class="zcms-btn-group">
+        <label>Width <input type="number" data-k="width" value="${b.width}"></label>
+        <label>Height <input type="number" data-k="height" value="${b.height}"></label>
+      </div>`;
+  }
+  if (b.type === 'cta_banner') {
+    return `
+      <label>Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+      <label>Body <textarea data-k="body" rows="2">${escapeAttr(b.body)}</textarea></label>
+      <div class="zcms-meta-grid">
+        <label>Button Label <input data-k="button_label" value="${escapeAttr(b.button_label)}"></label>
+        <label style="grid-column:span 2">Button Link <input data-k="button_href" value="${escapeAttr(b.button_href)}"></label>
+      </div>`;
+  }
+  if (b.type === 'audio_embed') {
+    return `
+      <label>Audio Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
+      <label>Audio URL (MP3/Opus/WAV — renders player once set) <input data-k="audio_url" value="${escapeAttr(b.audio_url || '')}" placeholder="https://example.com/audio.mp3 or /media/..."></label>`;
+  }
+  return '';
+}
+
+function renderBlocksEditor() {
+  const box = $('zcms-blocks-container');
+  const blocks = state.activeEntry?.blocks || [];
+  box.innerHTML = blocks.map((b, i) => `
+    <div class="zcms-block-card" data-idx="${i}">
+      <div class="zcms-block-head">
+        <span>#${i + 1} · ${b.type}</span>
+        <div class="zcms-btn-group">
+          <button type="button" class="zcms-btn" data-act="up">↑</button>
+          <button type="button" class="zcms-btn" data-act="down">↓</button>
+          <button type="button" class="zcms-btn zcms-btn-danger" data-act="remove">✕</button>
+        </div>
+      </div>
+      <div class="zcms-block-fields">
+        ${renderBlockFieldsHtml(b)}
+        <details style="margin-top:.35rem">
+          <summary class="zcms-muted" style="cursor:pointer;font-size:11px">Advanced JSON</summary>
+          <textarea data-k="_json" rows="4" style="width:100%;margin-top:.35rem;font-family:monospace;font-size:12px">${escapeAttr(JSON.stringify(b, null, 2))}</textarea>
+        </details>
+      </div>
+    </div>`).join('');
+
+  box.querySelectorAll('.zcms-block-card').forEach((card) => {
+    const idx = Number(card.dataset.idx);
+    const blk = state.activeEntry.blocks[idx];
+
+    card.querySelectorAll('button[data-act]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const arr = state.activeEntry.blocks;
+        if (btn.dataset.act === 'remove') arr.splice(idx, 1);
+        if (btn.dataset.act === 'up' && idx > 0) [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+        if (btn.dataset.act === 'down' && idx < arr.length - 1) [arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]];
+        setDirty(true);
+        renderBlocksEditor();
+        updatePreview();
+      });
+    });
+
+    card.querySelectorAll('select[data-pick]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const opt = sel.selectedOptions[0];
+        if (!opt || !opt.value) return;
+        if (sel.dataset.pick === 'figure_img') {
+          blk.src = opt.value;
+          blk.width = Number(opt.dataset.w) || 1200;
+          blk.height = Number(opt.dataset.h) || 628;
+          if (opt.dataset.alt) blk.alt = opt.dataset.alt;
+        } else if (sel.dataset.pick === 'hero_img') {
+          blk.image_src = opt.value;
+          if (opt.dataset.alt) blk.image_alt = opt.dataset.alt;
+        }
+        renderBlocksEditor();
+        updatePreview();
+      });
+    });
+
+    card.querySelectorAll('button[data-subact]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.subact;
+        const subIdx = Number(btn.closest('[data-sub]')?.dataset.sub);
+        if (act === 'add-feature') blk.items.push({ title: 'New Feature', description: 'Short explanation.' });
+        if (act === 'add-faq') blk.items.push({ question: 'New Question?', answer: 'Clear answer.' });
+        if (act === 'rm-item') blk.items.splice(subIdx, 1);
+        if (act === 'add-row') blk.rows.push(blk.headers.map(() => 'Value'));
+        if (act === 'rm-row') blk.rows.splice(subIdx, 1);
+        if (act === 'add-tier') blk.tiers.push({ name: 'Pro', price: '$29', period: '/mo', badge: 'Popular', highlighted: true, features: ['Everything in Starter'], cta_label: 'Choose Pro', cta_href: '/' });
+        if (act === 'rm-tier') blk.tiers.splice(subIdx, 1);
+        renderBlocksEditor();
+        updatePreview();
+      });
+    });
+
+    card.querySelectorAll('[data-subk]').forEach((inp) => {
+      const handler = () => {
+        const subIdx = Number(inp.closest('[data-sub]').dataset.sub);
+        const k = inp.dataset.subk;
+        if (k === 'row') {
+          blk.rows[subIdx] = inp.value.split('|').map((s) => s.trim());
+        } else if (blk.type === 'pricing_table') {
+          if (k === 'features') blk.tiers[subIdx].features = inp.value.split('\n').map((s) => s.trim()).filter(Boolean);
+          else if (k === 'highlighted') blk.tiers[subIdx].highlighted = inp.checked;
+          else if ((k === 'badge' || k === 'cta_label' || k === 'cta_href') && !inp.value.trim()) blk.tiers[subIdx][k] = null;
+          else blk.tiers[subIdx][k] = inp.value;
+        } else {
+          blk.items[subIdx][k] = inp.value;
+        }
+        updatePreview();
+      };
+      inp.addEventListener(inp.type === 'checkbox' ? 'change' : 'input', handler);
+    });
+
+    card.querySelectorAll('input[data-k], textarea[data-k], select[data-k]').forEach((inp) => {
+      const handler = () => {
+        const key = inp.dataset.k;
+        if (key === '_json') {
+          try {
+            state.activeEntry.blocks[idx] = JSON.parse(inp.value);
+          } catch (err) {
+            setScoreBadge('Invalid JSON', 'error');
+            $('zcms-preview-audit').innerHTML = `<div class="zcms-issue is-error"><strong>JSON Syntax Error:</strong> ${escapeAttr(err.message)}</div>`;
+            return;
+          }
+        } else if (key === 'paragraphs') {
+          blk.paragraphs = inp.value.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+        } else if (key === 'headers') {
+          blk.headers = inp.value.split('|').map((s) => s.trim()).filter(Boolean);
+        } else if (key === 'width' || key === 'height' || key === 'columns' || key === 'heading_level' || key === 'max_items') {
+          blk[key] = Number(inp.value) || 0;
+        } else if (['cta_label', 'cta_href', 'image_src', 'image_alt', 'audio_url'].includes(key) && !inp.value.trim()) {
+          blk[key] = null;
+        } else if (key === 'heading' && (blk.type === 'rich_text' || blk.type === 'code_block') && !inp.value.trim()) {
+          blk[key] = null;
+        } else {
+          blk[key] = inp.value;
+        }
+        setDirty(true);
+        updatePreview();
+      };
+      inp.addEventListener(inp.tagName === 'SELECT' ? 'change' : 'input', handler);
+    });
+  });
+}
+
+function syncMetaFields() {
+  if (!state.activeEntry) return;
+  const slug = $('f-slug').value.trim() || '/';
+  state.activeEntry.slug = slug.startsWith('/') ? slug : `/${slug}`;
+  state.activeEntry.collection = $('f-collection').value.trim() || 'pages';
+  state.activeEntry.status = $('f-status').value;
+  state.activeEntry.seo.title = $('f-title').value;
+  state.activeEntry.seo.description = $('f-desc').value;
+  state.activeEntry.seo.canonical_path = state.activeEntry.slug;
+  state.activeEntry.seo.robots = $('f-robots').value || null;
+  state.activeEntry.seo.og_image = $('f-og-image').value.trim() || null;
+  state.activeEntry.seo.og_image_alt = $('f-og-alt').value.trim() || null;
+  state.activeEntry.author = $('f-author').value.trim() || null;
+  state.activeEntry.tags = $('f-tags').value.split(',').map((s) => s.trim()).filter(Boolean);
+  state.activeEntry.excerpt = $('f-excerpt').value.trim() || null;
+  state.activeEntry.locale = ($('f-locale')?.value || 'en').trim().toLowerCase() || 'en';
+  state.activeEntry.translation_group = $('f-tgroup')?.value.trim() || null;
+  const pubAt = $('f-publish-at')?.value.trim() || '';
+  const unpubAt = $('f-unpublish-at')?.value.trim() || '';
+  state.activeEntry.publish_at = pubAt ? (pubAt.length === 16 ? `${pubAt}:00Z` : pubAt) : null;
+  state.activeEntry.unpublish_at = unpubAt ? (unpubAt.length === 16 ? `${unpubAt}:00Z` : unpubAt) : null;
+  state.activeEntry.updated_at = new Date().toISOString();
+}
+
+async function updatePreview() {
+  if (!state.activeEntry) return;
+  syncMetaFields();
+  let result = runWasmPreview(state.activeEntry, state.theme, state.layout, state.entries);
+  if (!result) {
+    result = await apiJson('/api/v1/preview', {
+      method: 'POST',
+      body: JSON.stringify({ entry: state.activeEntry, theme: state.theme, layout: state.layout })
+    });
+  }
+  if (!result.ok) {
+    setScoreBadge('Invalid', 'error');
+    $('zcms-preview-audit').innerHTML = (result.validation_errors || ['Validation error'])
+      .map((e) => `<div class="zcms-issue is-error">${escapeAttr(e)}</div>`).join('');
+    return;
+  }
+  $('zcms-preview-frame').srcdoc = result.html;
+  if ($('zcms-layout-preview')) $('zcms-layout-preview').srcdoc = result.html;
+  if ($('zcms-theme-preview')) $('zcms-theme-preview').srcdoc = result.html;
+  $('zcms-preview-md').textContent = result.markdown;
+  const audit = result.audit || { score: 0, issues: [] };
+  const level = audit.score < 70 ? 'error' : (audit.score < 90 ? 'warning' : 'ok');
+  setScoreBadge(`SEO: ${audit.score}/100`, level);
+  $('zcms-preview-audit').innerHTML = audit.issues.length
+    ? audit.issues.map((iss) => `<div class="zcms-issue is-${iss.severity}"><strong>${iss.code}</strong>: ${escapeAttr(iss.message)}</div>`).join('')
+    : '<div class="zcms-issue">All on-page SEO, heading, CLS, and guardrail checks passed (100/100).</div>';
+}
+
+function renderLayoutForm() {
+  const l = state.layout;
+  if (!l) return;
+  $('l-brand').value = l.brand_name || '';
+  $('l-header-style').value = l.header_style || 'split';
+  $('l-logo').value = l.logo_url || '';
+  $('l-favicon').value = l.favicon_url || '';
+  if ($('l-logo-picker')) $('l-logo-picker').innerHTML = mediaOptionsHtml();
+  if ($('l-favicon-picker')) $('l-favicon-picker').innerHTML = mediaOptionsHtml();
+  $('l-verify').value = l.verification_meta || '';
+  $('l-footer-text').value = l.footer_text || '';
+  $('l-custom-css').value = l.custom_css || '';
+
+  const renderLinkList = (elId, arr, keyName) => {
+    $(elId).innerHTML = (arr || []).map((item, idx) => `<div class="zcms-row-between" data-lidx="${idx}">
+      <input style="flex:1" data-lk="label" value="${escapeAttr(item.label)}" placeholder="Label">
+      <input style="flex:1" data-lk="href" value="${escapeAttr(item.href)}" placeholder="/about">
+      <button type="button" class="zcms-btn zcms-btn-danger" data-lrm="${keyName}">✕</button>
+    </div>`).join('');
+    $(elId).querySelectorAll('input[data-lk]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const idx = Number(inp.closest('[data-lidx]').dataset.lidx);
+        arr[idx][inp.dataset.lk] = inp.value;
+      });
+    });
+    $(elId).querySelectorAll('button[data-lrm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.closest('[data-lidx]').dataset.lidx);
+        arr.splice(idx, 1);
+        renderLayoutForm();
+      });
+    });
+  };
+  renderLinkList('l-nav-list', l.nav_links, 'nav');
+  renderLinkList('l-footer-list', l.footer_links, 'footer');
+}
+
+function renderVibeButtons(containerId, activeName, onPick) {
+  const el = $(containerId);
+  if (!el) return;
+  el.innerHTML = VIBE_PRESETS.map((v) => `
+    <button type="button" class="zcms-vibe-btn ${activeName === v.id ? 'is-selected' : ''}" data-vibe="${v.id}">
+      <span class="zcms-swatch" style="background:${v.accent}"></span>
+      <span class="zcms-swatch" style="background:${v.bg_surface}"></span>
+      ${v.label}
+    </button>`).join('');
+  el.querySelectorAll('button[data-vibe]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = VIBE_PRESETS.find((p) => p.id === btn.dataset.vibe);
+      if (preset) onPick(preset);
+    });
+  });
+}
+
+function downloadJsonFile(filename, obj) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function renderTemplates() {
+  renderVibeButtons('wiz-vibes', state.wizardTheme?.name, (preset) => {
+    const { id, label, ...tokens } = preset;
+    state.wizardTheme = { name: id, ...tokens };
+    $('wiz-brand-color').value = preset.accent;
+    renderTemplates();
+  });
+
+  $('zcms-templates-grid').innerHTML = state.templates.map((t) => `<article class="zcms-card">
+    <div class="zcms-row-between" style="margin-bottom:.4rem">
+      <span class="zcms-badge">${escapeAttr(t.category)}</span>
+      ${t.is_custom ? '<span class="zcms-badge zcms-badge-subtle">Custom</span>' : ''}
+    </div>
+    <h3>${escapeAttr(t.name)}</h3>
+    <p class="zcms-muted">${escapeAttr(t.description)}</p>
+    <div class="zcms-btn-group">
+      <button type="button" class="zcms-btn zcms-btn-primary" data-tpl="${escapeAttr(t.id)}">Apply</button>
+      <button type="button" class="zcms-btn" data-export-tpl="${escapeAttr(t.id)}">Export .json</button>
+      ${t.is_custom ? `<button type="button" class="zcms-btn zcms-btn-danger" data-del-tpl="${escapeAttr(t.id)}">Delete</button>` : ''}
+    </div>
+  </article>`).join('');
+
+  $('zcms-templates-grid').querySelectorAll('button[data-tpl]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const res = await apiJson('/api/v1/templates/apply', {
+        method: 'POST',
+        body: JSON.stringify({ template_id: btn.dataset.tpl, replace_home: true })
+      });
+      if (res.status === 'ok') {
+        showToast(`Applied template: ${btn.dataset.tpl}`);
+        await refreshAll(res.slug || '/');
+      }
+    });
+  });
+
+  $('zcms-templates-grid').querySelectorAll('button[data-export-tpl]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const found = state.templates.find((t) => t.id === btn.dataset.exportTpl);
+      if (!found) return;
+      const { is_custom, ...clean } = found;
+      downloadJsonFile(`${clean.id}.zeeml-template.json`, clean);
+      showToast(`Exported ${clean.id}.zeeml-template.json`);
+    });
+  });
+
+  $('zcms-templates-grid').querySelectorAll('button[data-del-tpl]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await apiJson(`/api/v1/templates/custom?id=${encodeURIComponent(btn.dataset.delTpl)}`, { method: 'DELETE' });
+      showToast(`Deleted custom template: ${btn.dataset.delTpl}`);
+      await refreshAll();
+    });
+  });
+}
+
+function renderThemeForm() {
+  const t = state.theme;
+  if (!t) return;
+  renderVibeButtons('theme-vibes', t.name, (preset) => {
+    const { id, label, ...tokens } = preset;
+    state.theme = { name: id, ...tokens };
+    renderThemeForm();
+    updatePreview();
+    showToast(`Previewing ${label} vibe — click Save Theme to persist`);
+  });
+  $('t-harmony-color').value = t.accent || '#1e3a8a';
+  $('t-name').value = t.name;
+  $('t-bg').value = t.bg_surface;
+  $('t-card').value = t.bg_card;
+  $('t-text').value = t.text_primary;
+  $('t-muted').value = t.text_muted;
+  $('t-accent').value = t.accent;
+  $('t-border').value = t.border;
+  $('t-radius').value = t.radius_px;
+  $('t-maxw').value = t.max_width_px;
+  $('t-font-sans').value = t.font_sans;
+  $('t-font-heading').value = t.font_heading;
+}
+
+function renderMedia() {
+  const folders = Array.from(new Set(['/', ...state.media.map((m) => m.folder || '/')])).sort();
+  const folderSel = $('m-folder-filter');
+  if (folderSel) {
+    const prev = folderSel.value || 'all';
+    folderSel.innerHTML = '<option value="all">All Folders</option>' + folders.map((f) => `<option value="${escapeAttr(f)}" ${prev === f ? 'selected' : ''}>${escapeAttr(f)}</option>`).join('');
+  }
+  const q = ($('m-search')?.value || '').trim().toLowerCase();
+  const fld = folderSel?.value || 'all';
+  const sortBy = $('m-sort')?.value || 'newest';
+  let items = state.media.filter((m) => {
+    if (fld !== 'all' && (m.folder || '/') !== fld) return false;
+    if (q && !(m.filename || '').toLowerCase().includes(q) && !(m.alt || '').toLowerCase().includes(q) && !(m.caption || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
+  if (sortBy === 'name') items.sort((a, b) => a.filename.localeCompare(b.filename));
+  else if (sortBy === 'size') items.sort((a, b) => (b.bytes_len || 0) - (a.bytes_len || 0));
+
+  const isTable = state.mediaView === 'table';
+  $('zcms-media-grid')?.classList.toggle('is-hidden', isTable);
+  $('zcms-media-table-wrap')?.classList.toggle('is-hidden', !isTable);
+
+  $('zcms-media-grid').innerHTML = items.map((m) => `<article class="zcms-card">
+    <img class="zcms-media-thumb" src="${escapeAttr(m.url)}?v=${m.bytes_len}" alt="${escapeAttr(m.alt)}" width="${m.width}" height="${m.height}">
+    <strong>${escapeAttr(m.filename)}</strong>
+    <div class="zcms-muted" style="font-size:12px"><code>${escapeAttr(m.folder || '/')}</code> · ${m.width}×${m.height} · ${Math.max(1, Math.round((m.bytes_len || 0) / 1024))} KB</div>
+    ${m.caption ? `<div class="zcms-muted" style="font-size:12px">${escapeAttr(m.caption)}</div>` : ''}
+    <div class="zcms-btn-group" style="margin-top:.5rem">
+      <button type="button" class="zcms-btn" data-edit-media="${escapeAttr(m.id)}">Edit / Replace</button>
+      <button type="button" class="zcms-btn" data-copy="${escapeAttr(m.url)}">Copy URL</button>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-del-media="${escapeAttr(m.id)}">Delete</button>
+    </div>
+  </article>`).join('') || '<p class="zcms-muted">No matching media assets.</p>';
+
+  if ($('zcms-media-table-body')) {
+    $('zcms-media-table-body').innerHTML = items.map((m) => `<tr>
+      <td><img src="${escapeAttr(m.url)}?v=${m.bytes_len}" alt="${escapeAttr(m.alt)}" style="width:48px;height:34px;object-fit:cover;border-radius:4px"></td>
+      <td><strong>${escapeAttr(m.filename)}</strong></td>
+      <td><code>${escapeAttr(m.folder || '/')}</code></td>
+      <td>${m.width}×${m.height}</td>
+      <td>${escapeAttr(m.alt)}</td>
+      <td><div class="zcms-btn-group">
+        <button type="button" class="zcms-btn" data-edit-media="${escapeAttr(m.id)}">Edit / Replace</button>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-del-media="${escapeAttr(m.id)}">Delete</button>
+      </div></td>
+    </tr>`).join('') || '<tr><td colspan="6" class="zcms-muted">No matching media assets.</td></tr>';
+  }
+
+  document.querySelectorAll('button[data-copy]').forEach((b) => {
+    b.addEventListener('click', () => {
+      navigator.clipboard?.writeText(b.dataset.copy);
+      showToast(`Copied ${b.dataset.copy}`);
+    });
+  });
+  document.querySelectorAll('button[data-edit-media]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const m = state.media.find((x) => x.id === b.dataset.editMedia);
+      if (!m) return;
+      state.editingMediaId = m.id;
+      $('mm-filename').value = m.filename || '';
+      $('mm-folder').value = m.folder || '/';
+      $('mm-alt').value = m.alt || '';
+      $('mm-caption').value = m.caption || '';
+      $('mm-url-preview').textContent = m.url;
+      $('mm-replace-file').value = '';
+      renderCropPreview(`${m.url}?v=${m.bytes_len}`);
+      $('zcms-media-modal')?.showModal();
+    });
+  });
+  document.querySelectorAll('button[data-del-media]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await apiJson(`/api/v1/media?id=${encodeURIComponent(b.dataset.delMedia)}`, { method: 'DELETE' });
+      showToast('Deleted media asset');
+      await refreshAll();
+    });
+  });
+}
+
+function renderRedirects() {
+  $('zcms-redirect-list').innerHTML = state.redirects.map((r) => `<li class="zcms-row-between" style="cursor:default">
+    <span><strong>${r.status_code}</strong> ${escapeAttr(r.from_path)} → ${escapeAttr(r.to_path || '(Gone)')}</span>
+    <button type="button" class="zcms-btn zcms-btn-danger" data-del-red="${escapeAttr(r.from_path)}">Delete</button>
+  </li>`).join('') || '<li class="zcms-muted">No redirect rules configured.</li>';
+
+  $('zcms-redirect-list').querySelectorAll('button[data-del-red]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await apiJson(`/api/v1/redirects?from=${encodeURIComponent(b.dataset.delRed)}`, { method: 'DELETE' });
+      showToast('Redirect removed');
+      await refreshAll();
+    });
+  });
+}
+
+function renderIntegrations() {
+  const i = state.integrations || {};
+  $('i-ga4').value = i.ga4_id || '';
+  $('i-gtm').value = i.gtm_id || '';
+  $('i-clarity').value = i.clarity_id || '';
+  $('i-plausible-dom').value = i.plausible_domain || '';
+  $('i-plausible-url').value = i.plausible_script_url || '';
+  $('i-cf-token').value = i.cloudflare_beacon_token || '';
+  $('i-umami-id').value = i.umami_website_id || '';
+  $('i-umami-url').value = i.umami_script_url || '';
+  $('i-bing').value = i.bing_verification || '';
+  $('i-indexnow').value = i.indexnow_key || '';
+  const idxLink = $('i-indexnow-verify');
+  if (idxLink) {
+    if (i.indexnow_key) {
+      idxLink.href = `/${encodeURIComponent(i.indexnow_key)}.txt`;
+      idxLink.classList.remove('is-hidden');
+    } else {
+      idxLink.classList.add('is-hidden');
+    }
+  }
+  $('i-form-url').value = i.form_webhook_url || '';
+  $('i-dnt').checked = Boolean(i.respect_dnt);
+
+  const origin = window.location.origin;
+  if ($('zcms-form-snippet')) {
+    $('zcms-form-snippet').textContent = `fetch('${origin}/api/v1/forms/submit', {\n  method: 'POST',\n  headers: { 'Content-Type': 'application/json' },\n  body: JSON.stringify({\n    form_name: 'contact',\n    name: 'Jane Doe',\n    email: 'jane@example.com',\n    message: 'Hello!',\n    source_slug: window.location.pathname,\n    _hp: '' // leave empty (spam honeypot)\n  })\n});`;
+  }
+  if ($('zcms-log-snippet')) {
+    $('zcms-log-snippet').textContent = `# Stream last 200 Nginx access log lines via cron:\ntail -n 200 /var/log/nginx/access.log | jq -Rs '{raw_logs: .}' | \\\n  curl -s -X POST ${origin}/api/v1/seo/logs/ingest \\\n    -H "Content-Type: application/json" \\\n    -H "Authorization: Bearer $ZEEML_CMS_API_TOKEN" \\\n    --data-binary @-`;
+  }
+
+  $('zcms-webhook-list').innerHTML = (state.webhooks || []).map((w) => {
+    const hdrCount = (w.headers || []).length;
+    const label = w.name ? `${w.name} — ${w.url}` : w.url;
+    return `<li class="zcms-row-between" style="cursor:default">
+      <div>
+        <strong>${escapeAttr(label)}</strong>
+        <div class="zcms-muted" style="font-size:12px">${escapeAttr((w.events || []).join(', '))}${w.secret ? ' · HMAC signed' : ''}${hdrCount ? ` · ${hdrCount} custom header${hdrCount === 1 ? '' : 's'}` : ''}</div>
+      </div>
+      <div class="zcms-btn-group">
+        <button type="button" class="zcms-btn" data-trigger-wh="${escapeAttr(w.id)}">Trigger Test</button>
+        <button type="button" class="zcms-btn zcms-btn-danger" data-del-wh="${escapeAttr(w.id)}">Delete</button>
+      </div>
+    </li>`;
+  }).join('') || '<li class="zcms-muted">No outbound webhooks registered.</li>';
+
+  $('zcms-webhook-list').querySelectorAll('button[data-trigger-wh]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      b.textContent = 'Sending...';
+      const res = await apiJson('/api/v1/webhooks/trigger', {
+        method: 'POST',
+        body: JSON.stringify({ id: b.dataset.triggerWh })
+      });
+      b.disabled = false;
+      b.textContent = 'Trigger Test';
+      if (res.status === 'ok' && res.delivery) {
+        const d = res.delivery;
+        showToast(d.ok ? `Webhook OK: HTTP ${d.status_code} (${d.latency_ms}ms)` : `Webhook failed: ${d.error || `HTTP ${d.status_code}`} (${d.latency_ms}ms)`);
+        await refreshAll();
+      } else {
+        showToast(res.error || 'Webhook trigger failed');
+      }
+    });
+  });
+
+  $('zcms-webhook-list').querySelectorAll('button[data-del-wh]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await apiJson(`/api/v1/webhooks?id=${encodeURIComponent(b.dataset.delWh)}`, { method: 'DELETE' });
+      showToast('Webhook deleted');
+      await refreshAll();
+    });
+  });
+
+  if ($('zcms-webhook-deliveries')) {
+    $('zcms-webhook-deliveries').innerHTML = (state.webhookDeliveries || []).slice(0, 15).map((d) => `
+      <li class="zcms-row-between" style="cursor:default">
+        <div>
+          <span class="zcms-badge ${d.ok ? 'zcms-badge-ok' : 'zcms-badge-warn'}">${d.ok ? `HTTP ${d.status_code}` : (d.status_code ? `HTTP ${d.status_code}` : 'ERR')}</span>
+          <strong>${escapeAttr(d.event)}</strong> → <span class="zcms-muted">${escapeAttr(d.url)}</span>
+          <div class="zcms-muted" style="font-size:12px">${d.latency_ms}ms · ${escapeAttr(formatEpoch(d.created_at_epoch_sec))}${d.error ? ` · ${escapeAttr(d.error)}` : (d.response_snippet ? ` · ${escapeAttr(d.response_snippet)}` : '')}</div>
+        </div>
+      </li>
+    `).join('') || '<li class="zcms-muted">No webhook deliveries yet. Click "Trigger Test" or save an entry to test.</li>';
+  }
+
+  $('zcms-forms-list').innerHTML = (state.submissions || []).map((s) => `<li class="zcms-row-between" style="cursor:default">
+    <span><strong>${escapeAttr(s.name)} (${escapeAttr(s.email)})</strong><div class="zcms-muted">${escapeAttr(s.message)}</div></span>
+    <button type="button" class="zcms-btn zcms-btn-danger" data-del-form="${s.id}">Delete</button>
+  </li>`).join('') || '<li class="zcms-muted">No form submissions yet.</li>';
+
+  $('zcms-forms-list').querySelectorAll('button[data-del-form]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await apiJson(`/api/v1/forms/submissions?id=${encodeURIComponent(b.dataset.delForm)}`, { method: 'DELETE' });
+      showToast('Submission removed');
+      await refreshAll();
+    });
+  });
+}
+
+function renderHeadlessCards() {
+  const origin = window.location.origin;
+  const items = [
+    ['Headless Entries JSON', `${origin}/api/v1/entries`],
+    ['Site Layout & Nav JSON', `${origin}/api/v1/layout`],
+    ['Integrations Config JSON', `${origin}/api/v1/integrations`],
+    ['Webhooks REST API', `${origin}/api/v1/webhooks`],
+    ['Site Health Report', `${origin}/api/v1/seo/site-health`],
+    ['Crawler Pulse Summary', `${origin}/api/v1/seo/crawler-pulse`],
+    ['Markdown Twin (.md)', `${origin}/index.md`],
+    ['XML Sitemap / RSS / llms.txt', `${origin}/sitemap.xml`]
+  ];
+  $('zcms-headless-cards').innerHTML = items.map(([name, url]) => `<article class="zcms-card">
+    <h3>${name}</h3>
+    <code style="word-break:break-all;font-size:12px">${url}</code>
+    <div style="margin-top:.65rem"><a class="zcms-btn" href="${url}" target="_blank" rel="noopener">Open Endpoint ↗</a></div>
+  </article>`).join('');
+
+  if ($('zcms-headless-snippets')) {
+    $('zcms-headless-snippets').textContent = `# 1. Fetch all entries (curl)\ncurl -s ${origin}/api/v1/entries\n\n# 2. Fetch rendered HTML + Markdown + SEO Audit (JavaScript)\nconst { entry, html, markdown, audit } = await fetch('${origin}/api/v1/entries?slug=/').then(r => r.json());\n\n# 3. Publish / Update entry with Bearer token (Python)\nimport requests\nrequests.post('${origin}/api/v1/entries',\n  headers={'Authorization': 'Bearer YOUR_TOKEN'},\n  json=entry_payload)\n\n# 4. Full Site JSON Backup\ncurl -s ${origin}/api/v1/system/backup -o zeeml-backup.json`;
+  }
+}
+
+function renderSiteHealth() {
+  const h = state.siteHealth;
+  if (!h) return;
+  $('zcms-health-kpis').innerHTML = [
+    ['Site Health Score', `${h.overall_score}/100`],
+    ['Published Pages', String(h.total_published)],
+    ['Orphan Pages', String(h.orphan_pages.length)],
+    ['Broken Internal Links', String(h.broken_internal_links.length)],
+    ['Redirect Chains', String(h.redirect_chains.length)],
+    ['Duplicate Titles', String(h.duplicate_titles.length)]
+  ].map(([k, v]) => `<div class="zcms-kpi"><span>${k}</span><strong>${v}</strong></div>`).join('');
+
+  const alerts = [];
+  for (const o of h.orphan_pages) alerts.push(`<div class="zcms-issue is-warning"><strong>Orphan Page:</strong> ${escapeAttr(o)} has 0 internal inbound links.</div>`);
+  for (const b of h.broken_internal_links) alerts.push(`<div class="zcms-issue is-error"><strong>Broken Link:</strong> ${escapeAttr(b.from_slug)} → ${escapeAttr(b.target_path)} (${escapeAttr(b.reason)})</div>`);
+  for (const c of h.redirect_chains) alerts.push(`<div class="zcms-issue is-warning"><strong>Redirect Chain:</strong> ${escapeAttr(c.hops.join(' → '))}</div>`);
+  $('zcms-health-alerts').innerHTML = alerts.length ? alerts.join('') : '<div class="zcms-issue">Zero orphan pages, broken internal links, or redirect chains detected.</div>';
+
+  $('zcms-health-pages').innerHTML = (h.pages || []).map((p) => `<tr>
+    <td><strong>${escapeAttr(p.slug)}</strong></td>
+    <td>${p.score}/100</td>
+    <td>${p.inbound_links} / ${p.outbound_links}</td>
+    <td>${p.issues_count}</td>
+    <td><button type="button" class="zcms-btn" data-jump="${escapeAttr(p.slug)}">Edit</button></td>
+  </tr>`).join('');
+
+  $('zcms-health-pages').querySelectorAll('button[data-jump]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetSlug = btn.getAttribute('data-jump');
+      document.querySelector('.zcms-tab[data-tab="editor"]')?.click();
+      if (!state.entries.some((e) => e.slug === targetSlug)) {
+        const res = await apiJson('/api/v1/entries');
+        state.entries = res.entries || [];
+      }
+      selectEntry(targetSlug);
+    });
+  });
+}
+
+function renderCrawlerPulse() {
+  const p = state.crawlerPulse;
+  if (!p) return;
+  $('zcms-pulse-kpis').innerHTML = [
+    ['Total Crawler Hits', String(p.total_crawler_hits)],
+    ['Verified Crawlers', String(p.verified_hits)],
+    ['Spoofed Alerts', String(p.spoof_suspected_hits)],
+    ['Budget Waste (4xx/3xx)', String(p.crawl_budget_waste_hits)],
+    ['Never Visited Pages', String(p.never_visited_published.length)]
+  ].map(([k, v]) => `<div class="zcms-kpi"><span>${k}</span><strong>${v}</strong></div>`).join('');
+
+  $('zcms-pulse-families').innerHTML = (p.by_family || []).map((f) => `<tr>
+    <td><strong>${escapeAttr(f.family)}</strong></td>
+    <td>${f.total}</td>
+    <td>${f.verified}</td>
+    <td>${f.spoofed}</td>
+    <td>${f.waste_hits}</td>
+  </tr>`).join('') || '<tr><td colspan="5" class="zcms-muted">No crawler visits recorded yet.</td></tr>';
+
+  $('zcms-pulse-unvisited').innerHTML = (p.never_visited_published || []).length
+    ? p.never_visited_published.map((s) => `<div class="zcms-issue is-warning">${escapeAttr(s)} — no verified crawler visits yet</div>`).join('')
+    : '<div class="zcms-issue">Every published page has been visited by crawlers.</div>';
+
+  const pathHtml = [];
+  for (const w of (p.waste_paths || []).slice(0, 6)) pathHtml.push(`<div class="zcms-issue is-error"><strong>Waste HTTP ${w.last_status}:</strong> ${escapeAttr(w.path)} (${w.hits} hits)</div>`);
+  for (const t of (p.top_crawled_paths || []).slice(0, 6)) pathHtml.push(`<div class="zcms-issue"><strong>HTTP ${t.last_status}:</strong> ${escapeAttr(t.path)} (${t.hits} hits)</div>`);
+  $('zcms-pulse-paths').innerHTML = pathHtml.join('') || '<div class="zcms-muted">Import logs or receive crawler traffic to populate route pulse.</div>';
+}
+
+async function refreshAll(selectSlug = null) {
+  const authRes = await apiJson('/api/v1/auth/status');
+  state.authStatus = authRes.status === 'ok' ? authRes : state.authStatus;
+  if (state.authStatus.has_admin && !state.authStatus.authenticated) {
+    renderSecurity();
+    showAuthOverlay('login');
+    return;
+  }
+  hideAuthOverlay();
+
+  const [health, entriesRes, themeRes, layoutRes, tplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
+    apiJson('/api/v1/health'),
+    apiJson('/api/v1/entries'),
+    apiJson('/api/v1/theme'),
+    apiJson('/api/v1/layout'),
+    apiJson('/api/v1/templates'),
+    apiJson('/api/v1/media'),
+    apiJson('/api/v1/redirects'),
+    apiJson('/api/v1/integrations'),
+    apiJson('/api/v1/webhooks'),
+    apiJson('/api/v1/webhooks/deliveries'),
+    apiJson('/api/v1/tokens'),
+    apiJson('/api/v1/users'),
+    apiJson('/api/v1/schemas'),
+    apiJson('/api/v1/components'),
+    apiJson('/api/v1/settings/public-permissions'),
+    apiJson('/api/v1/settings/smtp'),
+    apiJson('/api/v1/forms/submissions'),
+    apiJson('/api/v1/seo/site-health'),
+    apiJson('/api/v1/seo/crawler-pulse')
+  ]);
+  $('zcms-engine-badge').textContent = `${health.engine} · ${health.entries} entries`;
+  const authBadge = $('zcms-auth-badge');
+  if (authBadge) {
+    if (state.authStatus.authenticated && state.authStatus.user) {
+      authBadge.textContent = `Admin · ${state.authStatus.user.email}`;
+      authBadge.classList.remove('zcms-badge-warn');
+      authBadge.classList.add('zcms-badge-ok');
+    } else if (health.auth_protected) {
+      authBadge.textContent = `${health.env_mode === 'production' ? 'Prod' : 'Dev'} · Auth Protected`;
+      authBadge.classList.remove('zcms-badge-warn');
+      authBadge.classList.add('zcms-badge-ok');
+    } else {
+      authBadge.textContent = `${health.env_mode === 'production' ? 'Prod · Fail-Closed' : 'Dev · Open (Setup Admin)'}`;
+      authBadge.classList.remove('zcms-badge-ok');
+      authBadge.classList.add('zcms-badge-warn');
+    }
+  }
+  state.entries = entriesRes.entries || [];
+  state.theme = themeRes.theme;
+  state.layout = layoutRes.layout;
+  state.templates = tplRes.templates || [];
+  state.media = mediaRes.media || [];
+  state.redirects = redRes.redirects || [];
+  state.integrations = intRes.integrations || {};
+  state.webhooks = whRes.webhooks || [];
+  state.webhookDeliveries = dlvRes.deliveries || [];
+  state.tokens = tokRes.tokens || [];
+  state.users = usersRes.users || [];
+  state.schemas = schemasRes.schemas || [];
+  state.components = compsRes.components || [];
+  if (pubPolRes.policy) state.publicPolicy = pubPolRes.policy;
+  if (smtpRes.smtp) state.smtpConfig = smtpRes.smtp;
+  state.submissions = formRes.submissions || [];
+  state.siteHealth = siteHealthRes.site_health;
+  state.crawlerPulse = pulseRes.crawler_pulse;
+  renderHome();
+  renderContentTable();
+  renderSecurity();
+  renderP3Settings();
+  renderSchemas();
+  renderLayoutForm();
+  renderTemplates();
+  renderThemeForm();
+  renderMedia();
+  renderRedirects();
+  renderIntegrations();
+  renderHeadlessCards();
+  renderSiteHealth();
+  renderCrawlerPulse();
+  const target = selectSlug || state.activeEntry?.slug || state.entries[0]?.slug;
+  if (target) selectEntry(target);
+}
+
+function wireEvents() {
+  document.querySelectorAll('.zcms-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.zcms-tab').forEach((t) => t.classList.remove('is-active'));
+      document.querySelectorAll('.zcms-view').forEach((v) => v.classList.remove('is-active'));
+      tab.classList.add('is-active');
+      $(`tab-${tab.dataset.tab}`).classList.add('is-active');
+    });
+  });
+
+  document.querySelectorAll('.zcms-subtab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.zcms-subtab').forEach((b) => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+      state.previewMode = btn.dataset.preview;
+      $('zcms-preview-frame').classList.toggle('is-hidden', state.previewMode !== 'html');
+      $('zcms-preview-md').classList.toggle('is-hidden', state.previewMode !== 'md');
+      $('zcms-preview-audit').classList.toggle('is-hidden', state.previewMode !== 'audit');
+    });
+  });
+
+  ['f-slug', 'f-collection', 'f-status', 'f-title', 'f-desc', 'f-robots', 'f-author', 'f-tags', 'f-og-image', 'f-og-alt', 'f-excerpt', 'f-locale', 'f-tgroup', 'f-publish-at', 'f-unpublish-at'].forEach((id) => {
+    $(id)?.addEventListener($(id).tagName === 'SELECT' || $(id).type === 'datetime-local' ? 'change' : 'input', () => {
+      setDirty(true);
+      if (id === 'f-collection') renderCustomFieldsEditor();
+      updatePreview();
+    });
+  });
+
+  // P2 Content Manager Table, Filters, Pagination, Bulk Actions & Scheduler
+  ['cm-search', 'cm-col-filter', 'cm-status-filter', 'cm-locale-filter', 'cm-sort', 'cm-page-size'].forEach((id) => {
+    $(id)?.addEventListener($(id).tagName === 'SELECT' ? 'change' : 'input', () => {
+      state.cmPage = 1;
+      renderContentTable();
+    });
+  });
+  $('cm-prev-page')?.addEventListener('click', () => { if (state.cmPage > 1) { state.cmPage--; renderContentTable(); } });
+  $('cm-next-page')?.addEventListener('click', () => { state.cmPage++; renderContentTable(); });
+  $('cm-col-toggles')?.querySelectorAll('input[data-cm-col]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      state.cmVisibleCols[cb.dataset.cmCol] = cb.checked;
+      renderContentTable();
+    });
+  });
+  $('cm-select-all')?.addEventListener('change', () => {
+    const checked = $('cm-select-all').checked;
+    $('cm-table-body')?.querySelectorAll('input[data-cm-chk]').forEach((cb) => {
+      cb.checked = checked;
+      if (checked) state.cmSelected.add(cb.dataset.cmChk);
+      else state.cmSelected.delete(cb.dataset.cmChk);
+    });
+    const n = state.cmSelected.size;
+    $('cm-bulk-bar')?.classList.toggle('is-hidden', n === 0);
+    if ($('cm-selected-count')) $('cm-selected-count').textContent = `${n} selected`;
+  });
+  document.querySelectorAll('button[data-cm-bulk]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const slugs = Array.from(state.cmSelected);
+      if (!slugs.length) return;
+      const action = btn.dataset.cmBulk;
+      const res = await apiJson('/api/v1/entries/bulk', {
+        method: 'POST',
+        body: JSON.stringify({ action, slugs })
+      });
+      if (res.status === 'ok') {
+        state.cmSelected.clear();
+        if ($('cm-select-all')) $('cm-select-all').checked = false;
+        showToast(`Bulk ${action}: ${res.affected} updated${res.skipped ? `, ${res.skipped} skipped` : ''}`);
+        await refreshAll();
+      } else {
+        showToast(res.error || 'Bulk action failed');
+      }
+    });
+  });
+  $('cm-run-scheduler')?.addEventListener('click', async () => {
+    const res = await apiJson('/api/v1/scheduler/run', { method: 'POST', body: '{}' });
+    if (res.status === 'ok') {
+      showToast(`Scheduler checked: ${res.published} published, ${res.unpublished} unpublished`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Scheduler run failed');
+    }
+  });
+  $('cm-new-entry')?.addEventListener('click', () => {
+    document.querySelector('.zcms-tab[data-tab="editor"]')?.click();
+    $('zcms-new-entry')?.click();
+  });
+
+  // P2 i18n Add Translation helper
+  $('zcms-add-translation')?.addEventListener('click', () => {
+    if (!state.activeEntry) return;
+    syncMetaFields();
+    const targetLocale = prompt('Enter target locale code (e.g. es, fr, de, hi, ja):', 'es');
+    if (!targetLocale || !targetLocale.trim()) return;
+    const loc = targetLocale.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+    if (!loc) return;
+    const grp = state.activeEntry.translation_group || state.activeEntry.slug.replace(/^\/+/, '').replace(/\//g, '-') || 'home';
+    const baseSlug = state.activeEntry.slug === '/' ? '' : state.activeEntry.slug;
+    const newSlug = `/${loc}${baseSlug}`;
+    const copy = JSON.parse(JSON.stringify(state.activeEntry));
+    copy.id = `entry_${Date.now()}`;
+    copy.slug = newSlug;
+    copy.seo.canonical_path = newSlug;
+    copy.locale = loc;
+    copy.translation_group = grp;
+    copy.status = 'draft';
+    state.activeEntry = copy;
+    state.originalSlug = null;
+    $('f-slug').value = copy.slug;
+    $('f-status').value = copy.status;
+    $('f-locale').value = copy.locale;
+    $('f-tgroup').value = copy.translation_group;
+    $('zcms-editor-heading').textContent = `New Translation (${loc}) ${copy.slug}`;
+    setDirty(true);
+    updatePreview();
+    showToast(`Drafted ${loc} translation in group "${grp}" — click Save & Publish`);
+  });
+
+  document.querySelectorAll('#tab-home button[data-jump-tab]').forEach((b) => {
+    b.addEventListener('click', () => document.querySelector(`.zcms-tab[data-tab="${b.dataset.jumpTab}"]`)?.click());
+  });
+
+  // P1 Team Users & Profile Password
+  $('u-create-btn')?.addEventListener('click', async () => {
+    const res = await apiJson('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('u-name').value.trim(),
+        email: $('u-email').value.trim(),
+        password: $('u-password').value,
+        role: $('u-role').value
+      })
+    });
+    if (res.status === 'ok') {
+      $('u-name').value = '';
+      $('u-email').value = '';
+      $('u-password').value = '';
+      showToast(`Created user ${res.user.email} (${res.user.role})`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed creating user');
+    }
+  });
+
+  $('me-change-pw-btn')?.addEventListener('click', async () => {
+    const res = await apiJson('/api/v1/auth/me/password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: $('me-cur-pw').value,
+        new_password: $('me-new-pw').value
+      })
+    });
+    if (res.status === 'ok') {
+      $('me-cur-pw').value = '';
+      $('me-new-pw').value = '';
+      showToast('Password updated');
+    } else {
+      showToast(res.error || 'Password update failed');
+    }
+  });
+
+  // P1 Content-Type Schema Builder
+  $('sc-add-field-btn')?.addEventListener('click', () => {
+    state.schemaFieldsDraft.push({ name: '', label: '', field_type: 'text', required: false, unique: false, private: false, enum_options: [] });
+    renderSchemaFieldsDraft();
+  });
+  $('sc-reset-btn')?.addEventListener('click', () => {
+    $('sc-id').value = '';
+    $('sc-name').value = '';
+    $('sc-desc').value = '';
+    state.schemaFieldsDraft = [{ name: 'title_short', label: 'Short Title', field_type: 'text', required: true, unique: false, private: false, enum_options: [] }];
+    renderSchemaFieldsDraft();
+  });
+  $('sc-save-btn')?.addEventListener('click', async () => {
+    const schema = {
+      id: $('sc-id').value.trim().toLowerCase(),
+      display_name: $('sc-name').value.trim(),
+      description: $('sc-desc').value.trim(),
+      is_single_type: Boolean($('sc-single')?.checked),
+      fields: (state.schemaFieldsDraft || []).map((f) => ({
+        name: (f.name || '').trim().toLowerCase(),
+        label: (f.label || '').trim(),
+        field_type: f.field_type || 'text',
+        required: Boolean(f.required),
+        unique: Boolean(f.unique),
+        private: Boolean(f.private),
+        min_len: null,
+        max_len: null,
+        enum_options: f.field_type === 'enum' ? (f.enum_options || []) : [],
+        relation_collection: f.field_type === 'relation' ? ((f.relation_collection || '').trim() || null) : null,
+        relation_many: f.field_type === 'relation' ? Boolean(f.relation_many) : false,
+        component_id: f.field_type === 'component' ? ((f.component_id || '').trim() || null) : null,
+        allowed_components: f.field_type === 'dynamic_zone' ? (f.allowed_components || []) : [],
+        condition: f.condition && f.condition.field ? f.condition : null
+      }))
+    };
+    const res = await apiJson('/api/v1/schemas', { method: 'POST', body: JSON.stringify(schema) });
+    if (res.status === 'ok') {
+      showToast(`Saved content type "${schema.display_name}"`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Schema validation failed');
+    }
+  });
+
+  // P1 Media Filter/View & Details/Replace Modal
+  ['m-search', 'm-folder-filter', 'm-sort'].forEach((id) => {
+    $(id)?.addEventListener($(id).tagName === 'SELECT' ? 'change' : 'input', renderMedia);
+  });
+  $('m-view-grid')?.addEventListener('click', () => {
+    state.mediaView = 'grid';
+    $('m-view-grid').classList.add('zcms-btn-primary');
+    $('m-view-table').classList.remove('zcms-btn-primary');
+    renderMedia();
+  });
+  $('m-view-table')?.addEventListener('click', () => {
+    state.mediaView = 'table';
+    $('m-view-table').classList.add('zcms-btn-primary');
+    $('m-view-grid').classList.remove('zcms-btn-primary');
+    renderMedia();
+  });
+  $('zcms-media-modal-close')?.addEventListener('click', () => $('zcms-media-modal')?.close());
+  $('mm-save-meta')?.addEventListener('click', async () => {
+    if (!state.editingMediaId) return;
+    const res = await apiJson('/api/v1/media/update', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: state.editingMediaId,
+        filename: $('mm-filename').value.trim(),
+        folder: $('mm-folder').value.trim() || '/',
+        alt: $('mm-alt').value.trim(),
+        caption: $('mm-caption').value.trim()
+      })
+    });
+    if (res.status === 'ok') {
+      showToast('Media metadata updated');
+      $('zcms-media-modal')?.close();
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed updating media');
+    }
+  });
+  $('mm-replace-btn')?.addEventListener('click', () => {
+    const file = $('mm-replace-file')?.files?.[0];
+    if (!file || !state.editingMediaId) return showToast('Select a replacement image file first');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const res = await apiJson('/api/v1/media/replace', {
+        method: 'POST',
+        body: JSON.stringify({ id: state.editingMediaId, mime: file.type, data_base64: reader.result })
+      });
+      if (res.status === 'ok') {
+        showToast(`Replaced file in place (${res.asset.width}×${res.asset.height}, same URL)`);
+        $('zcms-media-modal')?.close();
+        await refreshAll();
+      } else {
+        showToast(res.error || 'File replacement failed');
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  // P3 Media Import from URL & In-Browser Crop/WebP
+  $('m-import-btn')?.addEventListener('click', async () => {
+    const url = $('m-import-url')?.value.trim();
+    if (!url) return showToast('Enter an image URL first');
+    const res = await apiJson('/api/v1/media/import-url', {
+      method: 'POST',
+      body: JSON.stringify({
+        url,
+        alt: $('m-alt')?.value.trim() || 'Imported image',
+        caption: $('m-caption')?.value.trim() || '',
+        folder: $('m-folder')?.value.trim() || '/'
+      })
+    });
+    if (res.status === 'ok') {
+      $('m-import-url').value = '';
+      showToast(`Imported ${res.asset.filename} (${res.asset.width}×${res.asset.height})`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Import failed');
+    }
+  });
+  $('mm-crop-aspect')?.addEventListener('change', () => {
+    const m = state.media.find((x) => x.id === state.editingMediaId);
+    if (m) renderCropPreview(`${m.url}?v=${m.bytes_len}`);
+  });
+  $('mm-crop-apply')?.addEventListener('click', async () => {
+    const canvas = $('mm-crop-canvas');
+    if (!canvas || !state.editingMediaId || !canvas.width) return;
+    const q = Number($('mm-crop-quality')?.value || 85) / 100;
+    const dataUrl = canvas.toDataURL('image/webp', q);
+    const res = await apiJson('/api/v1/media/replace', {
+      method: 'POST',
+      body: JSON.stringify({ id: state.editingMediaId, mime: 'image/webp', data_base64: dataUrl })
+    });
+    if (res.status === 'ok') {
+      showToast(`Cropped & optimized WebP (${res.asset.width}×${res.asset.height})`);
+      $('zcms-media-modal')?.close();
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Crop save failed');
+    }
+  });
+
+  // P3 Reusable Components
+  $('comp-add-field-btn')?.addEventListener('click', () => {
+    state.compFieldsDraft.push({ name: '', label: '', field_type: 'text', required: false });
+    renderComponents();
+  });
+  $('comp-save-btn')?.addEventListener('click', async () => {
+    const comp = {
+      id: $('comp-id').value.trim().toLowerCase(),
+      display_name: $('comp-name').value.trim(),
+      category: $('comp-cat').value.trim(),
+      fields: (state.compFieldsDraft || []).map((f) => ({
+        name: (f.name || '').trim().toLowerCase(),
+        label: (f.label || '').trim(),
+        field_type: 'text',
+        required: Boolean(f.required)
+      }))
+    };
+    const res = await apiJson('/api/v1/components', { method: 'POST', body: JSON.stringify(comp) });
+    if (res.status === 'ok') {
+      $('comp-id').value = '';
+      $('comp-name').value = '';
+      $('comp-cat').value = '';
+      showToast(`Saved component "${comp.display_name}"`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Component validation failed');
+    }
+  });
+
+  // P3 Public API Policy & SMTP
+  $('pub-save-btn')?.addEventListener('click', async () => {
+    const policy = {
+      entries_read: Boolean($('pub-entries')?.checked),
+      media_read: Boolean($('pub-media')?.checked),
+      theme_layout_read: Boolean($('pub-theme')?.checked),
+      schemas_read: Boolean($('pub-schemas')?.checked),
+      seo_read: Boolean($('pub-seo')?.checked),
+      forms_submit: Boolean($('pub-forms')?.checked)
+    };
+    const res = await apiJson('/api/v1/settings/public-permissions', { method: 'POST', body: JSON.stringify(policy) });
+    if (res.status === 'ok') {
+      showToast('Public API permissions policy saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed saving policy');
+    }
+  });
+  $('smtp-save-btn')?.addEventListener('click', async () => {
+    const smtp = {
+      host: $('smtp-host').value.trim(),
+      port: Number($('smtp-port').value) || 587,
+      username: $('smtp-user').value.trim(),
+      password: $('smtp-pass').value,
+      from_email: $('smtp-from-email').value.trim(),
+      from_name: $('smtp-from-name').value.trim(),
+      use_tls: Boolean($('smtp-tls')?.checked),
+      notify_on_form_submit: false,
+      notify_to_email: ''
+    };
+    const res = await apiJson('/api/v1/settings/smtp', { method: 'POST', body: JSON.stringify(smtp) });
+    if (res.status === 'ok') {
+      $('smtp-pass').value = '';
+      showToast('SMTP configuration saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed saving SMTP config');
+    }
+  });
+  $('smtp-test-btn')?.addEventListener('click', async () => {
+    const to = $('smtp-test-to').value.trim();
+    if (!to) return showToast('Enter a test recipient email first');
+    const res = await apiJson('/api/v1/settings/smtp/test', { method: 'POST', body: JSON.stringify({ to }) });
+    if (res.status === 'ok') {
+      showToast(`Test email sent (${res.latency_ms}ms)`);
+    } else {
+      showToast(res.error || 'SMTP test failed');
+    }
+  });
+
+  $('zcms-entry-search')?.addEventListener('input', renderEntryList);
+  $('zcms-entry-filter')?.addEventListener('change', renderEntryList);
+
+  $('zcms-quickstart-btn')?.addEventListener('click', () => $('zcms-quickstart-modal')?.showModal());
+  $('zcms-auth-badge')?.addEventListener('click', () => {
+    if (!state.authStatus.has_admin) {
+      showAuthOverlay('setup');
+    } else {
+      document.querySelector('.zcms-tab[data-tab="security"]')?.click();
+    }
+  });
+  $('zcms-quickstart-close')?.addEventListener('click', () => $('zcms-quickstart-modal')?.close());
+  $('zcms-open-setup-btn')?.addEventListener('click', () => showAuthOverlay('setup'));
+  $('zcms-auth-dismiss')?.addEventListener('click', () => hideAuthOverlay());
+
+  async function doSignOut() {
+    await apiJson('/api/v1/auth/logout', { method: 'POST', body: '{}' });
+    showToast('Signed out');
+    await refreshAll();
+  }
+  $('zcms-signout-btn')?.addEventListener('click', doSignOut);
+  $('zcms-security-signout-btn')?.addEventListener('click', doSignOut);
+
+  $('zcms-auth-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const mode = $('zcms-auth-overlay').dataset.mode || 'login';
+    const email = $('auth-email').value.trim();
+    const password = $('auth-password').value;
+    const name = $('auth-name').value.trim();
+    const endpoint = mode === 'setup' ? '/api/v1/auth/setup' : '/api/v1/auth/login';
+    const payload = mode === 'setup' ? { name, email, password } : { email, password };
+    const res = await apiJson(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+    if (res.status === 'ok') {
+      hideAuthOverlay();
+      showToast(mode === 'setup' ? 'Super Admin created & signed in' : `Welcome back, ${res.user?.name || email}`);
+      await refreshAll();
+    } else {
+      const errEl = $('zcms-auth-error');
+      errEl.textContent = res.error || 'Authentication failed';
+      errEl.classList.remove('is-hidden');
+    }
+  });
+
+  $('tok-scope')?.addEventListener('change', () => {
+    $('tok-custom-perms-wrap')?.classList.toggle('is-hidden', $('tok-scope').value !== 'custom');
+  });
+
+  $('tok-create-btn')?.addEventListener('click', async () => {
+    const name = $('tok-name').value.trim();
+    const description = $('tok-desc').value.trim();
+    const scope = $('tok-scope').value;
+    const ttlVal = Number($('tok-ttl').value);
+    const permissions = scope === 'custom'
+      ? [...$('tok-perms-checks').querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value)
+      : [];
+    const res = await apiJson('/api/v1/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name, description, scope, permissions, ttl_days: ttlVal > 0 ? ttlVal : null })
+    });
+    if (res.status === 'ok' && res.plain_token) {
+      $('tok-name').value = '';
+      $('tok-desc').value = '';
+      $('zcms-new-token-value').textContent = res.plain_token;
+      $('zcms-new-token-banner').classList.remove('is-hidden');
+      showToast('API token generated — copy it now');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Could not create API token');
+    }
+  });
+
+  $('zcms-copy-new-token')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText($('zcms-new-token-value')?.textContent || '');
+    showToast('Copied API token to clipboard');
+  });
+
+  $('w-add-header-btn')?.addEventListener('click', () => {
+    state.webhookHeadersDraft.push({ key: '', value: '' });
+    renderWebhookHeaderDrafts();
+  });
+  $('w-refresh-deliveries')?.addEventListener('click', () => refreshAll());
+
+  $('zcms-backup-btn')?.addEventListener('click', async () => {
+    const data = await apiJson('/api/v1/system/backup');
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadJsonFile(`zeeml-cms-backup-${dateStr}.json`, data);
+    showToast('Downloaded full site JSON backup');
+  });
+
+  $('zcms-copy-api-snippet')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText($('zcms-headless-snippets')?.textContent || '');
+    showToast('Copied API snippets');
+  });
+
+  $('zcms-test-form-btn')?.addEventListener('click', async () => {
+    const res = await apiJson('/api/v1/forms/submit', {
+      method: 'POST',
+      body: JSON.stringify({
+        form_name: 'contact',
+        name: 'Test Visitor',
+        email: 'visitor@example.com',
+        message: 'Sample contact message sent from Admin Studio.',
+        source_slug: '/',
+        _hp: ''
+      })
+    });
+    if (res.status === 'ok') {
+      showToast(`Test submission #${res.submission_id} added to inbox`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Test submission failed');
+    }
+  });
+
+  $('l-logo-picker')?.addEventListener('change', () => {
+    const v = $('l-logo-picker').value;
+    if (v) { $('l-logo').value = v; syncAndPreviewLayout(); }
+  });
+  $('l-favicon-picker')?.addEventListener('change', () => {
+    const v = $('l-favicon-picker').value;
+    if (v) { $('l-favicon').value = v; syncAndPreviewLayout(); }
+  });
+  function syncAndPreviewLayout() {
+    if (!state.layout) return;
+    state.layout.brand_name = $('l-brand').value.trim() || 'ZeeML CMS';
+    state.layout.header_style = $('l-header-style').value;
+    state.layout.logo_url = $('l-logo').value.trim() || null;
+    state.layout.favicon_url = $('l-favicon').value.trim() || null;
+    state.layout.footer_text = $('l-footer-text').value;
+    state.layout.custom_css = $('l-custom-css').value;
+    updatePreview();
+  }
+  ['l-brand', 'l-header-style', 'l-logo', 'l-favicon', 'l-footer-text', 'l-custom-css'].forEach((id) => {
+    $(id)?.addEventListener($(id).tagName === 'SELECT' ? 'change' : 'input', syncAndPreviewLayout);
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      $('zcms-save-entry')?.click();
+    }
+  });
+
+  $('f-og-picker').addEventListener('change', () => {
+    const opt = $('f-og-picker').selectedOptions[0];
+    if (!opt || !opt.value) return;
+    $('f-og-image').value = opt.value;
+    if (opt.dataset.alt) $('f-og-alt').value = opt.dataset.alt;
+    updatePreview();
+  });
+
+  $('zcms-add-block-btn').addEventListener('click', () => {
+    if (!state.activeEntry) return;
+    state.activeEntry.blocks.push(defaultBlock($('zcms-add-block-type').value));
+    renderBlocksEditor();
+    updatePreview();
+  });
+
+  $('zcms-new-entry').addEventListener('click', () => {
+    const slug = `/post-${Date.now().toString().slice(-4)}`;
+    const entry = {
+      id: `entry_${Date.now()}`,
+      collection: 'posts',
+      slug,
+      status: 'draft',
+      seo: {
+        title: 'New Article — ZeeML CMS Draft Post',
+        description: 'Write a concise 110 to 160 character summary explaining what readers will learn from this article on your site.',
+        canonical_path: slug,
+        robots: null,
+        og_image: null,
+        og_image_alt: null
+      },
+      author: null,
+      tags: [],
+      excerpt: null,
+      blocks: [defaultBlock('hero'), defaultBlock('rich_text')],
+      published_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    state.entries.push(entry);
+    selectEntry(slug);
+  });
+
+  $('zcms-save-entry').addEventListener('click', async () => {
+    if (!state.activeEntry) return;
+    syncMetaFields();
+    if (state.originalSlug && state.originalSlug !== '/' && state.originalSlug !== state.activeEntry.slug) {
+      const doRename = window.confirm(
+        `You changed the slug from "${state.originalSlug}" to "${state.activeEntry.slug}".\n\nClick OK to move the page and auto-create a 301 redirect (recommended for SEO), or Cancel to save as a separate copy.`
+      );
+      if (doRename) {
+        await apiJson('/api/v1/entries/rename', {
+          method: 'POST',
+          body: JSON.stringify({ old_slug: state.originalSlug, new_slug: state.activeEntry.slug, create_redirect: true })
+        });
+      }
+    }
+    const res = await apiJson('/api/v1/entries', {
+      method: 'POST',
+      body: JSON.stringify(state.activeEntry)
+    });
+    if (res.status === 'ok') {
+      setDirty(false);
+      state.originalSlug = res.slug;
+      showToast(`Saved ${res.slug} (Rev #${res.rev_id} · SEO ${res.audit.score}/100)`);
+      await refreshAll(res.slug);
+    } else {
+      showToast((res.validation_errors || [res.error]).join('; '));
+    }
+  });
+
+  $('zcms-delete-entry').addEventListener('click', async () => {
+    if (!state.activeEntry || state.activeEntry.slug === '/') {
+      showToast('Root "/" entry cannot be deleted');
+      return;
+    }
+    await apiJson(`/api/v1/entries?slug=${encodeURIComponent(state.activeEntry.slug)}`, { method: 'DELETE' });
+    showToast(`Deleted ${state.activeEntry.slug}`);
+    await refreshAll('/');
+  });
+
+  $('l-add-nav').addEventListener('click', () => {
+    if (!state.layout) return;
+    state.layout.nav_links.push({ label: 'New Link', href: '/' });
+    renderLayoutForm();
+  });
+  $('l-add-footer').addEventListener('click', () => {
+    if (!state.layout) return;
+    state.layout.footer_links.push({ label: 'Footer Link', href: '/' });
+    renderLayoutForm();
+  });
+  $('zcms-save-layout').addEventListener('click', async () => {
+    if (!state.layout) return;
+    state.layout.brand_name = $('l-brand').value.trim() || 'ZeeML CMS';
+    state.layout.header_style = $('l-header-style').value;
+    state.layout.logo_url = $('l-logo').value.trim() || null;
+    state.layout.favicon_url = $('l-favicon').value.trim() || null;
+    state.layout.verification_meta = $('l-verify').value.trim() || null;
+    state.layout.footer_text = $('l-footer-text').value;
+    state.layout.custom_css = $('l-custom-css').value;
+    const res = await apiJson('/api/v1/layout', { method: 'POST', body: JSON.stringify(state.layout) });
+    if (res.status === 'ok') {
+      showToast('Global header, nav & footer saved');
+      await refreshAll();
+    } else {
+      showToast((res.validation_errors || [res.error]).join('; '));
+    }
+  });
+
+  $('zcms-save-theme').addEventListener('click', async () => {
+    const theme = {
+      name: $('t-name').value.trim() || 'custom',
+      bg_surface: $('t-bg').value,
+      bg_card: $('t-card').value,
+      text_primary: $('t-text').value,
+      text_muted: $('t-muted').value,
+      accent: $('t-accent').value,
+      border: $('t-border').value,
+      radius_px: Number($('t-radius').value) || 8,
+      max_width_px: Number($('t-maxw').value) || 880,
+      font_sans: $('t-font-sans').value,
+      font_heading: $('t-font-heading').value
+    };
+    const res = await apiJson('/api/v1/theme', { method: 'POST', body: JSON.stringify(theme) });
+    if (res.status === 'ok') {
+      state.theme = res.theme;
+      showToast('Theme tokens saved');
+      updatePreview();
+    }
+  });
+
+  $('m-upload-btn').addEventListener('click', () => {
+    const file = $('m-file').files?.[0];
+    if (!file) return showToast('Select an image first');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const res = await apiJson('/api/v1/media', {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: file.name,
+          mime: file.type,
+          alt: $('m-alt').value.trim() || file.name,
+          caption: $('m-caption')?.value.trim() || '',
+          folder: $('m-folder')?.value.trim() || '/',
+          data_base64: reader.result
+        })
+      });
+      if (res.status === 'ok') {
+        showToast(`Uploaded ${res.asset.filename} (${res.asset.width}×${res.asset.height})`);
+        $('m-alt').value = '';
+        await refreshAll();
+      } else {
+        showToast(res.error || 'Upload failed');
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  // P3 Media Import from URL & In-Browser Crop/WebP
+  $('m-import-btn')?.addEventListener('click', async () => {
+    const url = $('m-import-url')?.value.trim();
+    if (!url) return showToast('Enter an image URL first');
+    const res = await apiJson('/api/v1/media/import-url', {
+      method: 'POST',
+      body: JSON.stringify({
+        url,
+        alt: $('m-alt')?.value.trim() || 'Imported image',
+        caption: $('m-caption')?.value.trim() || '',
+        folder: $('m-folder')?.value.trim() || '/'
+      })
+    });
+    if (res.status === 'ok') {
+      $('m-import-url').value = '';
+      showToast(`Imported ${res.asset.filename} (${res.asset.width}×${res.asset.height})`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Import failed');
+    }
+  });
+  $('mm-crop-aspect')?.addEventListener('change', () => {
+    const m = state.media.find((x) => x.id === state.editingMediaId);
+    if (m) renderCropPreview(`${m.url}?v=${m.bytes_len}`);
+  });
+  $('mm-crop-apply')?.addEventListener('click', async () => {
+    const canvas = $('mm-crop-canvas');
+    if (!canvas || !state.editingMediaId || !canvas.width) return;
+    const q = Number($('mm-crop-quality')?.value || 85) / 100;
+    const dataUrl = canvas.toDataURL('image/webp', q);
+    const res = await apiJson('/api/v1/media/replace', {
+      method: 'POST',
+      body: JSON.stringify({ id: state.editingMediaId, mime: 'image/webp', data_base64: dataUrl })
+    });
+    if (res.status === 'ok') {
+      showToast(`Cropped & optimized WebP (${res.asset.width}×${res.asset.height})`);
+      $('zcms-media-modal')?.close();
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Crop save failed');
+    }
+  });
+
+  // P3 Reusable Components
+  $('comp-add-field-btn')?.addEventListener('click', () => {
+    state.compFieldsDraft.push({ name: '', label: '', field_type: 'text', required: false });
+    renderComponents();
+  });
+  $('comp-save-btn')?.addEventListener('click', async () => {
+    const comp = {
+      id: $('comp-id').value.trim().toLowerCase(),
+      display_name: $('comp-name').value.trim(),
+      category: $('comp-cat').value.trim(),
+      fields: (state.compFieldsDraft || []).map((f) => ({
+        name: (f.name || '').trim().toLowerCase(),
+        label: (f.label || '').trim(),
+        field_type: 'text',
+        required: Boolean(f.required)
+      }))
+    };
+    const res = await apiJson('/api/v1/components', { method: 'POST', body: JSON.stringify(comp) });
+    if (res.status === 'ok') {
+      $('comp-id').value = '';
+      $('comp-name').value = '';
+      $('comp-cat').value = '';
+      showToast(`Saved component "${comp.display_name}"`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Component validation failed');
+    }
+  });
+
+  // P3 Public API Policy & SMTP
+  $('pub-save-btn')?.addEventListener('click', async () => {
+    const policy = {
+      entries_read: Boolean($('pub-entries')?.checked),
+      media_read: Boolean($('pub-media')?.checked),
+      theme_layout_read: Boolean($('pub-theme')?.checked),
+      schemas_read: Boolean($('pub-schemas')?.checked),
+      seo_read: Boolean($('pub-seo')?.checked),
+      forms_submit: Boolean($('pub-forms')?.checked)
+    };
+    const res = await apiJson('/api/v1/settings/public-permissions', { method: 'POST', body: JSON.stringify(policy) });
+    if (res.status === 'ok') {
+      showToast('Public API permissions policy saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed saving policy');
+    }
+  });
+  $('smtp-save-btn')?.addEventListener('click', async () => {
+    const smtp = {
+      host: $('smtp-host').value.trim(),
+      port: Number($('smtp-port').value) || 587,
+      username: $('smtp-user').value.trim(),
+      password: $('smtp-pass').value,
+      from_email: $('smtp-from-email').value.trim(),
+      from_name: $('smtp-from-name').value.trim(),
+      use_tls: Boolean($('smtp-tls')?.checked),
+      notify_on_form_submit: false,
+      notify_to_email: ''
+    };
+    const res = await apiJson('/api/v1/settings/smtp', { method: 'POST', body: JSON.stringify(smtp) });
+    if (res.status === 'ok') {
+      $('smtp-pass').value = '';
+      showToast('SMTP configuration saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed saving SMTP config');
+    }
+  });
+  $('smtp-test-btn')?.addEventListener('click', async () => {
+    const to = $('smtp-test-to').value.trim();
+    if (!to) return showToast('Enter a test recipient email first');
+    const res = await apiJson('/api/v1/settings/smtp/test', { method: 'POST', body: JSON.stringify({ to }) });
+    if (res.status === 'ok') {
+      showToast(`Test email sent (${res.latency_ms}ms)`);
+    } else {
+      showToast(res.error || 'SMTP test failed');
+    }
+  });
+
+  $('r-add-btn').addEventListener('click', async () => {
+    const rule = {
+      from_path: $('r-from').value.trim(),
+      to_path: $('r-to').value.trim(),
+      status_code: Number($('r-code').value)
+    };
+    const res = await apiJson('/api/v1/redirects', { method: 'POST', body: JSON.stringify(rule) });
+    if (res.status === 'ok') {
+      $('r-from').value = '';
+      $('r-to').value = '';
+      showToast('Redirect saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Invalid redirect');
+    }
+  });
+
+  $('zcms-refresh-health').addEventListener('click', () => refreshAll());
+  $('zcms-refresh-pulse').addEventListener('click', () => refreshAll());
+  $('zcms-log-sample').addEventListener('click', () => {
+    $('zcms-log-input').value = [
+      '66.249.66.1 - - [25/Dec/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0 (compatible; Googlebot/2.1)"',
+      '198.51.100.77 - - [25/Dec/2026:12:01:00 +0000] "GET /old-broken HTTP/1.1" 404 512 "-" "Mozilla/5.0 (compatible; Googlebot/2.1)"',
+      '{"ClientIP":"23.98.142.177","ClientRequestURI":"/","EdgeResponseStatus":200,"ClientRequestUserAgent":"GPTBot/1.0"}'
+    ].join('\n');
+  });
+  $('zcms-log-ingest').addEventListener('click', async () => {
+    const raw_logs = $('zcms-log-input').value.trim();
+    if (!raw_logs) return showToast('Paste access logs first');
+    const res = await apiJson('/api/v1/seo/logs/ingest', {
+      method: 'POST',
+      body: JSON.stringify({ raw_logs })
+    });
+    if (res.status === 'ok') {
+      showToast(`Imported ${res.ingested_crawler_events} verified/classified crawler events`);
+      $('zcms-log-input').value = '';
+      await refreshAll();
+    }
+  });
+
+  $('zcms-save-integrations').addEventListener('click', async () => {
+    const optStr = (id) => ($(id).value.trim() || null);
+    const payload = {
+      ga4_id: optStr('i-ga4'),
+      gtm_id: optStr('i-gtm'),
+      clarity_id: optStr('i-clarity'),
+      plausible_domain: optStr('i-plausible-dom'),
+      plausible_script_url: optStr('i-plausible-url'),
+      cloudflare_beacon_token: optStr('i-cf-token'),
+      umami_website_id: optStr('i-umami-id'),
+      umami_script_url: optStr('i-umami-url'),
+      bing_verification: optStr('i-bing'),
+      indexnow_key: optStr('i-indexnow'),
+      form_webhook_url: optStr('i-form-url'),
+      respect_dnt: $('i-dnt').checked
+    };
+    const res = await apiJson('/api/v1/integrations', { method: 'POST', body: JSON.stringify(payload) });
+    if (res.status === 'ok') {
+      showToast('Integrations saved & validated');
+      await refreshAll();
+    } else {
+      showToast((res.validation_errors || [res.error]).join('; '));
+    }
+  });
+
+  $('w-add-btn').addEventListener('click', async () => {
+    const name = $('w-name').value.trim();
+    const url = $('w-url').value.trim();
+    const events = [...$('w-events-checks').querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value);
+    const secret = $('w-secret').value.trim();
+    const headers = (state.webhookHeadersDraft || [])
+      .map((h) => ({ key: h.key.trim(), value: h.value.trim() }))
+      .filter((h) => h.key && h.value);
+    const res = await apiJson('/api/v1/webhooks', {
+      method: 'POST',
+      body: JSON.stringify({ id: `wh_${Date.now()}`, name, url, events, secret, headers, enabled: true })
+    });
+    if (res.status === 'ok') {
+      $('w-name').value = '';
+      $('w-url').value = '';
+      $('w-secret').value = '';
+      state.webhookHeadersDraft = [];
+      renderWebhookHeaderDrafts();
+      showToast('Webhook registered');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Invalid webhook');
+    }
+  });
+
+  // Guided Template Wizard events
+  $('wiz-goals').querySelectorAll('button[data-goal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $('wiz-goals').querySelectorAll('button[data-goal]').forEach((b) => b.classList.remove('is-selected'));
+      btn.classList.add('is-selected');
+      state.wizardGoal = btn.dataset.goal;
+      const defaults = GOAL_SECTION_DEFAULTS[state.wizardGoal] || ['hero', 'rich_text'];
+      $('wiz-sections').querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.checked = defaults.includes(cb.value);
+      });
+      $('wiz-name').value = `My ${btn.textContent.split('/')[0].trim()} Template`;
+    });
+  });
+
+  $('wiz-auto-harmony-btn').addEventListener('click', () => {
+    const hex = $('wiz-brand-color').value || '#1e3a8a';
+    state.wizardTheme = buildAutoHarmonyTheme(hex, `harmony-${hex.slice(1)}`);
+    renderTemplates();
+    showToast(`Auto-harmonized palette from ${hex}`);
+  });
+
+  $('t-harmony-btn').addEventListener('click', () => {
+    const hex = $('t-harmony-color').value || '#1e3a8a';
+    state.theme = buildAutoHarmonyTheme(hex, `harmony-${hex.slice(1)}`);
+    renderThemeForm();
+    updatePreview();
+    showToast(`Auto-harmonized palette from ${hex} — click Save Theme`);
+  });
+
+  async function runWizard(applyAfter) {
+    const name = $('wiz-name').value.trim() || 'Custom Template';
+    const brand = $('wiz-brand').value.trim() || 'My Site';
+    const tagline = $('wiz-tagline').value.trim() || 'Fast, search-ready pages published cleanly from one lightweight binary.';
+    const rawSlug = $('wiz-slug').value.trim() || '/';
+    const slug = rawSlug.startsWith('/') ? rawSlug : `/${rawSlug}`;
+    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || `custom-${Date.now()}`;
+    const selected = [...$('wiz-sections').querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value);
+    const blocks = (selected.length ? selected : ['hero']).map((t) => {
+      const b = defaultBlock(t);
+      if (t === 'hero') {
+        b.heading = `${brand} — Built for Clarity & Speed`;
+        b.subheading = tagline;
+      }
+      return b;
+    });
+    const seoTitle = `${brand} — ${name}`.slice(0, 62);
+    const seoDesc = (tagline.length >= 110 ? tagline : `${tagline} Explore structured guides, features, and fast static pages built with ${brand}.`).slice(0, 158);
+
+    const tpl = {
+      id,
+      name,
+      category: state.wizardGoal.toUpperCase(),
+      description: `Custom ${state.wizardGoal} template (${blocks.length} sections · ${state.wizardTheme.name}).`,
+      theme: state.wizardTheme,
+      sample_entry: {
+        id: `entry_${id}`,
+        collection: state.wizardGoal === 'blog' ? 'posts' : 'pages',
+        slug,
+        status: 'published',
+        seo: { title: seoTitle, description: seoDesc, canonical_path: slug, robots: null, og_image: null, og_image_alt: null },
+        author: brand,
+        tags: [state.wizardGoal],
+        excerpt: tagline,
+        blocks,
+        published_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      }
+    };
+    const saveRes = await apiJson('/api/v1/templates/custom', { method: 'POST', body: JSON.stringify(tpl) });
+    if (saveRes.status !== 'ok') return showToast(saveRes.error || 'Could not save template');
+    if (applyAfter) {
+      await apiJson('/api/v1/templates/apply', {
+        method: 'POST',
+        body: JSON.stringify({ template_id: id, target_slug: slug })
+      });
+      showToast(`Built, saved & applied "${name}" to ${slug}`);
+      await refreshAll(slug);
+    } else {
+      showToast(`Saved custom template "${name}"`);
+      await refreshAll();
+    }
+  }
+
+  $('wiz-save-only').addEventListener('click', () => runWizard(false));
+  $('wiz-build-apply').addEventListener('click', () => runWizard(true));
+
+  $('zcms-save-current-tpl').addEventListener('click', async () => {
+    if (!state.activeEntry || !state.theme) return showToast('Open an entry in Editor first');
+    syncMetaFields();
+    const baseName = `${state.activeEntry.seo.title.slice(0, 28)} Copy`;
+    const id = `saved-${Date.now().toString().slice(-6)}`;
+    const tpl = {
+      id,
+      name: baseName,
+      category: 'Saved',
+      description: `Saved from ${state.activeEntry.slug} (${state.activeEntry.blocks.length} blocks).`,
+      theme: state.theme,
+      sample_entry: state.activeEntry
+    };
+    const res = await apiJson('/api/v1/templates/custom', { method: 'POST', body: JSON.stringify(tpl) });
+    if (res.status === 'ok') {
+      showToast(`Saved current page as template "${baseName}"`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed saving template');
+    }
+  });
+
+  $('zcms-import-tpl-file').addEventListener('change', () => {
+    const file = $('zcms-import-tpl-file').files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '{}'));
+        const res = await apiJson('/api/v1/templates/custom', { method: 'POST', body: JSON.stringify(parsed) });
+        if (res.status === 'ok') {
+          showToast(`Imported custom template "${parsed.name || parsed.id}"`);
+          await refreshAll();
+        } else {
+          showToast(res.error || 'Template validation failed');
+        }
+      } catch (_) {
+        showToast('Invalid template JSON file');
+      }
+      $('zcms-import-tpl-file').value = '';
+    };
+    reader.readAsText(file);
+  });
+}
+
+(async function boot() {
+  wireEvents();
+  await tryInitWasm();
+  await refreshAll();
+})();

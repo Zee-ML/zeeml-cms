@@ -1,0 +1,20 @@
+[package]
+name = "zeeml-cms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight single-binary Dual-Mode CMS, Site Health, and Crawler Pulse server"
+
+[[bin]]
+name = "zeeml-cms"
+path = "src/main.rs"
+
+[dependencies]
+zeeml-cms-core = { path = "../cms-core" }
+serde.workspace = true
+serde_json.workspace = true
+redb = "2.4"
+getrandom = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+webpki-roots = "0.26"

@@ -1,0 +1,83 @@
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct CmsConfig {
+    pub host: String,
+    pub port: u16,
+    pub is_prod: bool,
+    pub site_url: String,
+    pub site_name: String,
+    pub data_dir: PathBuf,
+    pub admin_ui_dir: PathBuf,
+    pub dev_ui_from_disk: bool,
+    pub max_concurrent_conns: usize,
+    pub socket_timeout_secs: u64,
+    /// Optional Bearer API token required for write endpoints when set (mandatory in prod).
+    pub api_token: Option<String>,
+    /// Optional fail-open Content AI sidecar URL (e.g., M33 or Ollama). None by default.
+    pub ai_sidecar_url: Option<String>,
+    /// Optional fail-open TTS sidecar URL (e.g., M42-Orion). None by default (Guardrail #8).
+    pub tts_sidecar_url: Option<String>,
+}
+
+impl CmsConfig {
+    pub fn from_env() -> Self {
+        let host = std::env::var("ZEEML_CMS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let port = std::env::var("ZEEML_CMS_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(5090);
+        let site_url = std::env::var("ZEEML_CMS_SITE_URL")
+            .unwrap_or_else(|_| format!("http://{host}:{port}"));
+        let site_name =
+            std::env::var("ZEEML_CMS_SITE_NAME").unwrap_or_else(|_| "ZeeML CMS".to_string());
+        let data_dir = std::env::var("ZEEML_CMS_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("data"));
+        let admin_ui_dir = std::env::var("ZEEML_CMS_ADMIN_UI_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("admin_ui"));
+        let dev_ui_from_disk = std::env::var("ZEEML_CMS_DEV_UI")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(cfg!(debug_assertions));
+        let is_prod = std::env::var("ZEEML_CMS_ENV")
+            .or_else(|_| std::env::var("NODE_ENV"))
+            .map(|v| v.eq_ignore_ascii_case("production"))
+            .unwrap_or(false);
+        let max_concurrent_conns = std::env::var("ZEEML_CMS_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(4, 1024);
+        let socket_timeout_secs = std::env::var("ZEEML_CMS_SOCKET_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(5)
+            .clamp(1, 60);
+        let api_token = std::env::var("ZEEML_CMS_API_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let ai_sidecar_url = std::env::var("ZEEML_AI_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let tts_sidecar_url = std::env::var("ZEEML_TTS_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        Self {
+            host,
+            port,
+            is_prod,
+            site_url,
+            site_name,
+            data_dir,
+            admin_ui_dir,
+            dev_ui_from_disk,
+            max_concurrent_conns,
+            socket_timeout_secs,
+            api_token,
+            ai_sidecar_url,
+            tts_sidecar_url,
+        }
+    }
+}
