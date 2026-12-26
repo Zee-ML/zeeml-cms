@@ -23,7 +23,7 @@ const MAX_RETAINED_SNAPSHOTS: usize = 3;
 /// Official ZeeML CMS Ed25519 release verification public key (32 bytes hex).
 /// Overrideable via `ZEEML_CMS_UPDATE_PUBKEY` env var for enterprise mirrors or local CI tests.
 pub const DEFAULT_RELEASE_PUBKEY_HEX: &str =
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    "7a947f030f104f38abadd74731b5cea1e5a363147575b5f561b211af70850945";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeSettings {
