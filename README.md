@@ -1,18 +1,31 @@
-# ZeeML CMS (`D:/zeeml/cms/`)
+# ZeeML CMS
 
-Lightweight single-binary **Dual-Mode (SSR + Headless) Rust CMS** with built-in **Site Health**, **Crawler Pulse**, and optional fail-open bridges to ZeeML Content AI (`M33`) and TTS (`M42`).
+A lightweight (~3 MB), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API) with zero external runtime dependencies.
 
-## Architecture
-- `crates/cms-core`: Pure Rust (`serde`, `serde_json` only — zero OS/DB/network calls). Compiles natively AND to `wasm32-unknown-unknown`.
-- `crates/cms-server`: Pure-Rust native binary (`redb` ACID embedded DB, zero C FFI). Serves Dual-Mode SSR HTML, `.md` twins, `/sitemap.xml`, `/llms.txt`, Headless JSON API, and `admin_ui/`.
-- `admin_ui/`: Static ESM + CSS loaded from disk in dev (`0 ms` UI reload) and embedded into the binary in release mode.
-- `contracts/`: Canonical OpenAPI & storage schema contract shared by future `npm`, `pip`, and `vsx` packages.
+## Highlights
+- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, Docker, or external SQL server required.
+- **Dual-Mode Publishing:** Serves fast SEO-ready HTML pages, Markdown twins (`/<slug>.md`), `/sitemap.xml`, `/rss.xml`, `/llms.txt`, and a full `/api/v1/*` Headless REST API.
+- **Modern Admin Studio:** Guided 6-section sidebar, visual page & block editor, custom data types & reusable components, rich media library (images, MP4/WebM video with HTTP `206` streaming, audio, PDFs), and a modern design system with custom theme shell.
+- **Enterprise Security & RBAC:** PBKDF2-HMAC-SHA256 auth, `super_admin` / `editor` / `author` roles, scoped API tokens, login rate limiting, SSRF-protected webhooks & pure-Rust SMTP, and immutable audit logs.
+- **Signed One-Click Upgrades:** Ed25519-verified release manifests, 4-detector pre-flight conflict review (**Accept & Fix (Recommended)** vs **Reject**), and lock-free atomic snapshots with one-click rollback.
 
-## Quick Commands
-```powershell
-cargo test
-cargo build --target wasm32-unknown-unknown -p zeeml-cms-core
-cargo run -p zeeml-cms -- init
-cargo run -p zeeml-cms -- check
-cargo run -p zeeml-cms -- start
+## Quick Start
+
+```bash
+# Start locally on http://127.0.0.1:5090 (Admin Studio at /admin)
+./zeeml-cms start
+
+# Production mode (fail-closed auth, Secure cookies)
+ZEEML_CMS_ENV=production ZEEML_CMS_HOST=0.0.0.0 ZEEML_CMS_PORT=5090 ./zeeml-cms start
 ```
+
+## Build from Source
+
+```bash
+cargo test --workspace
+cargo build --release --bin zeeml-cms
+```
+
+## License
+
+MIT © 2026 [ZeeML](https://zeeml.com)

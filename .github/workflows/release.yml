@@ -1,0 +1,153 @@
+name: ZeeML CMS 4-Platform Signed Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+      channel:
+        description: 'Release channel (stable or beta)'
+        required: true
+        default: 'stable'
+      security_release:
+        description: 'Mark as security release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Test & Offline Security Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Build Linux release binary for hygiene check
+        run: cargo build --release --bin zeeml-cms
+      - name: Run offline pre-distribution gate (G3 + G7)
+        run: node scripts/verify_distribution_ready.js --offline
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: zeeml-cms.exe
+            out_name: zeeml-cms-windows-x86_64.exe
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: zeeml-cms
+            out_name: zeeml-cms-linux-x86_64
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_name: zeeml-cms
+            out_name: zeeml-cms-linux-aarch64
+          - platform: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bin_name: zeeml-cms
+            out_name: zeeml-cms-macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin zeeml-cms
+      - name: Stage binary artifact
+        shell: bash
+        run: |
+          mkdir -p dist-bins
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist-bins/${{ matrix.out_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: dist-bins/${{ matrix.out_name }}
+
+  sign-and-publish:
+    name: Sign Manifest & Publish to R2 + GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Download all 4 platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-bins
+          pattern: bin-*
+          merge-multiple: true
+      - name: Resolve version
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "channel=${{ inputs.channel }}" >> "$GITHUB_OUTPUT"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+            echo "version=${VER}" >> "$GITHUB_OUTPUT"
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build & Ed25519-sign releases.json
+        env:
+          ZEEML_RELEASE_PRIVKEY: ${{ secrets.ZEEML_RELEASE_PRIVKEY }}
+        run: |
+          chmod +x dist-bins/zeeml-cms-linux-x86_64
+          SEC_FLAG=""
+          if [ "${{ inputs.security_release }}" = "true" ]; then SEC_FLAG="--security"; fi
+          node scripts/build_signed_manifest.mjs \
+            --version "${{ steps.meta.outputs.version }}" \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --artifacts-dir dist-bins \
+            --out-dir dist-out \
+            --signer-bin dist-bins/zeeml-cms-linux-x86_64 \
+            $SEC_FLAG
+
+      - name: Upload signed binaries & releases.json to Cloudflare R2
+        if: ${{ secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_ACCOUNT_ID != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          R2_ENDPOINT="https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
+          VER="${{ steps.meta.outputs.version }}"
+          aws s3 cp "dist-out/cms/v${VER}/" "s3://zeeml-releases/cms/v${VER}/" \
+            --recursive \
+            --endpoint-url "$R2_ENDPOINT" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp "dist-out/cms/releases.json" "s3://zeeml-releases/cms/releases.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=300"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: ZeeML CMS v${{ steps.meta.outputs.version }}
+          files: |
+            dist-out/cms/v${{ steps.meta.outputs.version }}/*
+            dist-out/cms/releases.json

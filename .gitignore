@@ -1,0 +1,6 @@
+/target
+/data
+*.redb
+*.old
+.DS_Store
+Thumbs.db
