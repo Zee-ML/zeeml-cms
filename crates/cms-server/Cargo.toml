@@ -15,6 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 redb = "2.4"
 getrandom = "0.2"
+argon2 = "0.5"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
 ed25519-dalek = { version = "2", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"

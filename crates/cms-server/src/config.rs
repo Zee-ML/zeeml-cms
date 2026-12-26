@@ -1,4 +1,13 @@
+use std::net::IpAddr;
 use std::path::PathBuf;
+
+pub fn parse_trusted_proxies(raw: &str) -> Vec<IpAddr> {
+    raw.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct CmsConfig {
@@ -12,6 +21,9 @@ pub struct CmsConfig {
     pub dev_ui_from_disk: bool,
     pub max_concurrent_conns: usize,
     pub socket_timeout_secs: u64,
+    /// Explicit reverse-proxy IPs allowed to supply X-Real-IP / X-Forwarded-For.
+    /// Empty by default (direct peer IP is always used unless explicitly opted in).
+    pub trusted_proxies: Vec<IpAddr>,
     /// Optional Bearer API token required for write endpoints when set (mandatory in prod).
     pub api_token: Option<String>,
     /// Optional fail-open Content AI sidecar URL (e.g., M33 or Ollama). None by default.
@@ -58,6 +70,9 @@ impl CmsConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(5)
             .clamp(1, 60);
+        let trusted_proxies = std::env::var("ZEEML_CMS_TRUSTED_PROXIES")
+            .map(|v| parse_trusted_proxies(&v))
+            .unwrap_or_default();
         let api_token = std::env::var("ZEEML_CMS_API_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -86,6 +101,7 @@ impl CmsConfig {
             dev_ui_from_disk,
             max_concurrent_conns,
             socket_timeout_secs,
+            trusted_proxies,
             api_token,
             ai_sidecar_url,
             tts_sidecar_url,

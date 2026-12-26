@@ -64,10 +64,11 @@ pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String
         }
     );
     println!(
-        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | AI={} | TTS={}",
+        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | TrustedProxies: {} | AI={} | TTS={}",
         if cfg.is_prod { "production" } else { "development" },
         cfg.max_concurrent_conns,
         cfg.socket_timeout_secs,
+        cfg.trusted_proxies.len(),
         cfg.ai_sidecar_url.as_deref().unwrap_or("disabled"),
         cfg.tts_sidecar_url.as_deref().unwrap_or("disabled")
     );
@@ -244,7 +245,8 @@ fn percent_decode(input: &str) -> String {
 const SESSION_COOKIE_NAME: &str = "zcms_session";
 const SESSION_TTL_SECS: u64 = 7 * 86_400;
 const LOGIN_WINDOW_SECS: u64 = 900; // 15 minutes
-const LOGIN_MAX_FAILURES: usize = 5;
+const LOGIN_MAX_FAILURES_PER_PAIR: usize = 5;
+const LOGIN_MAX_FAILURES_PER_IP: usize = 20;
 
 struct LoginRateLimiter {
     buckets: Mutex<HashMap<String, Vec<Instant>>>,
@@ -257,15 +259,15 @@ impl LoginRateLimiter {
         }
     }
 
-    fn check_locked(&self, keys: &[String]) -> Option<u64> {
+    fn check_locked(&self, checks: &[(&str, usize)]) -> Option<u64> {
         let now = Instant::now();
         let window = Duration::from_secs(LOGIN_WINDOW_SECS);
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_retry: Option<u64> = None;
-        for k in keys {
-            if let Some(times) = map.get_mut(k) {
+        for (k, max_failures) in checks {
+            if let Some(times) = map.get_mut(*k) {
                 times.retain(|t| now.duration_since(*t) < window);
-                if times.len() >= LOGIN_MAX_FAILURES {
+                if times.len() >= *max_failures {
                     let oldest = times[0];
                     let elapsed = now.duration_since(oldest).as_secs();
                     let retry = LOGIN_WINDOW_SECS.saturating_sub(elapsed).max(1);
@@ -276,7 +278,7 @@ impl LoginRateLimiter {
         max_retry
     }
 
-    fn record_failure(&self, keys: &[String]) {
+    fn record_failure(&self, keys: &[&str]) {
         let now = Instant::now();
         let window = Duration::from_secs(LOGIN_WINDOW_SECS);
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,7 +289,7 @@ impl LoginRateLimiter {
             });
         }
         for k in keys {
-            let entry = map.entry(k.clone()).or_default();
+            let entry = map.entry((*k).to_string()).or_default();
             entry.retain(|t| now.duration_since(*t) < window);
             entry.push(now);
         }
@@ -547,25 +549,35 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Lin
 }
 
 /// Resolves the effective client IP for login rate limiting and crawl analytics.
-/// Only trusts `X-Forwarded-For` / `X-Real-IP` when the direct TCP peer is a loopback
-/// reverse proxy (`127.0.0.1` or `::1`), preventing direct external IP spoofing.
+/// Only trusts `X-Real-IP` / `X-Forwarded-For` when the direct TCP peer is explicitly
+/// listed in `ZEEML_CMS_TRUSTED_PROXIES`. Prefers `X-Real-IP` (set directly by Nginx/Caddy
+/// to `$remote_addr`), or selects the rightmost untrusted IP in `X-Forwarded-For` so
+/// client-prepended leftmost spoofed headers cannot bypass rate limiting.
 fn resolve_client_ip(
     socket_ip: Option<std::net::IpAddr>,
+    trusted_proxies: &[std::net::IpAddr],
     xff: Option<&str>,
     x_real_ip: Option<&str>,
 ) -> String {
-    let is_loopback = socket_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
-    if is_loopback {
-        if let Some(raw_xff) = xff {
-            if let Some(first) = raw_xff.split(',').next().map(|s| s.trim()) {
-                if first.parse::<std::net::IpAddr>().is_ok() {
-                    return first.to_string();
+    let peer_is_trusted = socket_ip
+        .map(|ip| trusted_proxies.contains(&ip))
+        .unwrap_or(false);
+    if peer_is_trusted {
+        if let Some(real) = x_real_ip.map(|s| s.trim()) {
+            if let Ok(parsed) = real.parse::<std::net::IpAddr>() {
+                if !trusted_proxies.contains(&parsed) {
+                    return parsed.to_string();
                 }
             }
         }
-        if let Some(real) = x_real_ip.map(|s| s.trim()) {
-            if real.parse::<std::net::IpAddr>().is_ok() {
-                return real.to_string();
+        if let Some(raw_xff) = xff {
+            for hop in raw_xff.rsplit(',') {
+                let candidate = hop.trim();
+                if let Ok(parsed) = candidate.parse::<std::net::IpAddr>() {
+                    if !trusted_proxies.contains(&parsed) {
+                        return parsed.to_string();
+                    }
+                }
             }
         }
     }
@@ -654,7 +666,12 @@ pub(crate) fn handle_connection(
         }
     }
 
-    let peer_ip = resolve_client_ip(socket_ip, xff_header.as_deref(), x_real_ip_header.as_deref());
+    let peer_ip = resolve_client_ip(
+        socket_ip,
+        &cfg.trusted_proxies,
+        xff_header.as_deref(),
+        x_real_ip_header.as_deref(),
+    );
 
     // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
     if method == "GET" && (path == "/admin" || path == "/admin/") {
@@ -1054,10 +1071,14 @@ fn handle_api(
             let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
             let password = v.get("password").and_then(|s| s.as_str()).unwrap_or("");
-            let email_key = format!("email:{}", email.trim().to_ascii_lowercase());
+            let norm_email = email.trim().to_ascii_lowercase();
+            let pair_key = format!("pair:{peer_ip}:{norm_email}");
             let ip_key = format!("ip:{peer_ip}");
-            let rate_keys = vec![ip_key, email_key.clone()];
-            if let Some(retry_after) = login_limiter().check_locked(&rate_keys) {
+            let checks = [
+                (pair_key.as_str(), LOGIN_MAX_FAILURES_PER_PAIR),
+                (ip_key.as_str(), LOGIN_MAX_FAILURES_PER_IP),
+            ];
+            if let Some(retry_after) = login_limiter().check_locked(&checks) {
                 let payload = json!({
                     "status": "error",
                     "error": format!("Too many failed login attempts. Try again in {retry_after} seconds."),
@@ -1074,7 +1095,7 @@ fn handle_api(
             }
             match storage.authenticate_admin(email, password) {
                 Ok(Some(user)) => {
-                    login_limiter().clear_key(&email_key);
+                    login_limiter().clear_key(&pair_key);
                     match storage.create_session(&user, SESSION_TTL_SECS) {
                         Ok((raw_sess, _)) => {
                             let cookie = build_session_cookie(&raw_sess, SESSION_TTL_SECS, cfg.is_prod);
@@ -1085,7 +1106,7 @@ fn handle_api(
                     }
                 }
                 Ok(None) => {
-                    login_limiter().record_failure(&rate_keys);
+                    login_limiter().record_failure(&[pair_key.as_str(), ip_key.as_str()]);
                     write_text(stream, 401, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid email or password"}"#, true, None)
                 }
                 Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
@@ -2560,6 +2581,65 @@ fn write_bytes_ext(
 #[cfg(test)]
 mod security_tests {
     use super::*;
+    use crate::config::parse_trusted_proxies;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    fn make_temp_test_env(is_prod: bool, trusted_proxies: Vec<IpAddr>) -> (CmsConfig, Arc<CmsStorage>, std::path::PathBuf) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("zeeml_cms_http_test_{pid}_{id}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        let storage = Arc::new(CmsStorage::open(&dir).expect("open temp storage"));
+        let cfg = CmsConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            is_prod,
+            site_url: "https://cms.example.com".to_string(),
+            site_name: "Test CMS".to_string(),
+            data_dir: dir.clone(),
+            admin_ui_dir: dir.join("admin_ui"),
+            dev_ui_from_disk: false,
+            max_concurrent_conns: 16,
+            socket_timeout_secs: 5,
+            trusted_proxies,
+            api_token: None,
+            ai_sidecar_url: None,
+            tts_sidecar_url: None,
+            update_manifest_url: "https://releases.zeeml.com/cms/releases.json".to_string(),
+            update_pubkey_hex: None,
+        };
+        (cfg, storage, dir)
+    }
+
+    fn send_raw_http(cfg: &CmsConfig, storage: Arc<CmsStorage>, raw_req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let cfg_clone = cfg.clone();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = handle_connection(stream, &cfg_clone, storage);
+        });
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.write_all(raw_req.as_bytes()).expect("write request");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read response");
+        let _ = handle.join();
+        String::from_utf8_lossy(&resp).to_string()
+    }
+
+    #[test]
+    fn parse_trusted_proxies_handles_ipv4_ipv6_and_invalid_entries() {
+        let parsed = parse_trusted_proxies("127.0.0.1, ::1, not-an-ip, , 10.0.0.5");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(parsed[1], "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(parsed[2], "10.0.0.5".parse::<IpAddr>().unwrap());
+        assert!(parse_trusted_proxies("").is_empty());
+    }
 
     #[test]
     fn read_only_token_blocked_from_audit_logs() {
@@ -2581,36 +2661,215 @@ mod security_tests {
     }
 
     #[test]
-    fn login_rate_limiter_locks_after_five_failures() {
-        let limiter = LoginRateLimiter::new();
-        let keys = vec!["ip:127.0.0.1".to_string(), "email:test@example.com".to_string()];
-        for _ in 0..4 {
-            limiter.record_failure(&keys);
-            assert!(limiter.check_locked(&keys).is_none());
-        }
-        limiter.record_failure(&keys);
-        assert!(limiter.check_locked(&keys).is_some());
-        limiter.clear_key("ip:127.0.0.1");
-        limiter.clear_key("email:test@example.com");
-        assert!(limiter.check_locked(&keys).is_none());
+    fn rbac_role_matrix_enforces_least_privilege() {
+        assert!(role_allows("super_admin", "POST", "/api/v1/users"));
+        assert!(role_allows("super_admin", "POST", "/api/v1/system/updates/apply"));
+        assert!(!role_allows("editor", "POST", "/api/v1/users"));
+        assert!(!role_allows("editor", "GET", "/api/v1/tokens"));
+        assert!(!role_allows("editor", "POST", "/api/v1/system/updates/apply"));
+        assert!(role_allows("editor", "POST", "/api/v1/entries"));
+        assert!(role_allows("author", "POST", "/api/v1/entries"));
+        assert!(!role_allows("author", "DELETE", "/api/v1/entries"));
+        assert!(!role_allows("author", "GET", "/api/v1/audit-logs"));
+        assert!(!role_allows("author", "POST", "/api/v1/webhooks"));
+        assert!(!role_allows("unknown_role", "GET", "/api/v1/entries"));
     }
 
     #[test]
-    fn proxy_ip_resolution_trusts_only_loopback_proxies() {
-        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let ext: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+    fn login_rate_limiter_dual_bucket_isolates_nat_users_and_caps_ip_spray() {
+        let limiter = LoginRateLimiter::new();
+        let ip_key = "ip:203.0.113.9";
+        let pair_a = "pair:203.0.113.9:alice@example.com";
+        let pair_b = "pair:203.0.113.9:bob@example.com";
+
+        // 5 failures for Alice locks Alice's pair bucket
+        for _ in 0..4 {
+            limiter.record_failure(&[pair_a, ip_key]);
+            assert!(limiter.check_locked(&[(pair_a, 5), (ip_key, 20)]).is_none());
+        }
+        limiter.record_failure(&[pair_a, ip_key]);
+        assert!(limiter.check_locked(&[(pair_a, 5), (ip_key, 20)]).is_some());
+
+        // Bob on the same office NAT IP is NOT locked out
+        assert!(limiter.check_locked(&[(pair_b, 5), (ip_key, 20)]).is_none());
+
+        // Clearing Alice's pair key unlocks Alice
+        limiter.clear_key(pair_a);
+        assert!(limiter.check_locked(&[(pair_a, 5), (ip_key, 20)]).is_none());
+
+        // 15 more failures across distinct emails (total 20 on IP) locks the IP bucket
+        for i in 0..15 {
+            let p = format!("pair:203.0.113.9:spray{i}@example.com");
+            limiter.record_failure(&[p.as_str(), ip_key]);
+        }
+        assert!(limiter.check_locked(&[(pair_b, 5), (ip_key, 20)]).is_some());
+    }
+
+    #[test]
+    fn proxy_ip_resolution_requires_explicit_trusted_proxies_and_uses_rightmost_xff() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let proxy2: IpAddr = "10.0.0.2".parse().unwrap();
+        let ext: IpAddr = "198.51.100.42".parse().unwrap();
+
+        // Default empty trusted_proxies: loopback proxy headers MUST be ignored
         assert_eq!(
-            resolve_client_ip(Some(lo), Some("203.0.113.10, 127.0.0.1"), None),
-            "203.0.113.10"
+            resolve_client_ip(Some(lo), &[], Some("203.0.113.10"), Some("203.0.113.20")),
+            "127.0.0.1"
         );
+
+        // With explicit trusted proxy: X-Real-IP wins over spoofed XFF
+        let trusted = vec![lo, proxy2];
         assert_eq!(
-            resolve_client_ip(Some(lo), None, Some("203.0.113.20")),
+            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55"), Some("203.0.113.20")),
             "203.0.113.20"
         );
-        // External direct peer must NOT be able to spoof X-Forwarded-For
+
+        // Rightmost untrusted hop in XFF defeats leftmost client spoofing
         assert_eq!(
-            resolve_client_ip(Some(ext), Some("1.2.3.4"), Some("5.6.7.8")),
+            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55, 10.0.0.2"), None),
+            "203.0.113.55"
+        );
+
+        // External untrusted peer can never spoof XFF or X-Real-IP
+        assert_eq!(
+            resolve_client_ip(Some(ext), &trusted, Some("1.2.3.4"), Some("5.6.7.8")),
             "198.51.100.42"
         );
+    }
+
+    #[test]
+    fn http_prod_mode_fails_closed_on_anonymous_write() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let req = "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let resp = send_raw_http(&cfg, storage, req);
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"), "got: {resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_csrf_blocks_cross_origin_write() {
+        let (cfg, storage, dir) = make_temp_test_env(false, vec![]);
+        let req = "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let resp = send_raw_http(&cfg, storage, req);
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
+        assert!(resp.contains("CSRF guard"), "got: {resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_rejects_oversized_body_with_413() {
+        let (cfg, storage, dir) = make_temp_test_env(false, vec![]);
+        let req = "POST /api/v1/entries HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999999\r\n\r\n";
+        let resp = send_raw_http(&cfg, storage, req);
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "got: {resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_media_supports_206_partial_and_416_out_of_range() {
+        let (cfg, storage, dir) = make_temp_test_env(false, vec![]);
+        let asset = storage
+            .save_media("sample.pdf", "application/pdf", "", b"%PDF-1.4\n1")
+            .expect("save media");
+
+        let req_206 = format!(
+            "GET /media/{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-3\r\n\r\n",
+            asset.id
+        );
+        let resp_206 = send_raw_http(&cfg, Arc::clone(&storage), &req_206);
+        assert!(resp_206.starts_with("HTTP/1.1 206 Partial Content"), "got: {resp_206}");
+        assert!(resp_206.contains("Content-Range: bytes 0-3/10"), "got: {resp_206}");
+        assert!(resp_206.ends_with("\r\n\r\n%PDF"), "got: {resp_206}");
+
+        let req_416 = format!(
+            "GET /media/{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=99-120\r\n\r\n",
+            asset.id
+        );
+        let resp_416 = send_raw_http(&cfg, storage, &req_416);
+        assert!(resp_416.starts_with("HTTP/1.1 416 Range Not Satisfiable"), "got: {resp_416}");
+        assert!(resp_416.contains("Content-Range: bytes */10"), "got: {resp_416}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_login_lockout_returns_429_and_respects_trusted_proxy_ip() {
+        let trusted = parse_trusted_proxies("127.0.0.1");
+        let (cfg, storage, dir) = make_temp_test_env(true, trusted);
+        storage
+            .create_first_admin("Admin", "locktest@example.com", "CorrectHorseBattery99!")
+            .expect("seed admin");
+
+        let bad_body = r#"{"email":"locktest@example.com","password":"wrong-password"}"#;
+        let bad_req = format!(
+            "POST /api/v1/auth/login HTTP/1.1\r\nHost: cms.example.com\r\nX-Real-IP: 198.51.100.77\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        for _ in 0..5 {
+            let r = send_raw_http(&cfg, Arc::clone(&storage), &bad_req);
+            assert!(r.starts_with("HTTP/1.1 401 Unauthorized"), "got: {r}");
+        }
+        // 6th attempt from same X-Real-IP + email must return 429 with Retry-After
+        let locked = send_raw_http(&cfg, Arc::clone(&storage), &bad_req);
+        assert!(locked.starts_with("HTTP/1.1 429 Too Many Requests"), "got: {locked}");
+        assert!(locked.contains("Retry-After:"), "got: {locked}");
+
+        // Another user on a different real IP behind the same Nginx loopback must NOT be locked out
+        let other_body = r#"{"email":"locktest@example.com","password":"CorrectHorseBattery99!"}"#;
+        let other_req = format!(
+            "POST /api/v1/auth/login HTTP/1.1\r\nHost: cms.example.com\r\nX-Real-IP: 198.51.100.88\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{other_body}",
+            other_body.len()
+        );
+        let ok_resp = send_raw_http(&cfg, storage, &other_req);
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+        assert!(ok_resp.contains("Set-Cookie: zcms_session="), "got: {ok_resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_redirect_blocks_crlf_injection_and_serves_valid_301() {
+        let (cfg, storage, dir) = make_temp_test_env(false, vec![]);
+        // Storage layer must reject CRLF header injection outright
+        let crlf_res = storage.put_redirect(&RedirectRule {
+            from_path: "/evil-redir".to_string(),
+            to_path: "/new-page\r\nSet-Cookie: evil=1".to_string(),
+            status_code: 301,
+        });
+        assert!(crlf_res.is_err(), "CRLF redirect must be rejected at storage layer");
+
+        // Valid redirect must serve clean 301 Location header
+        storage
+            .put_redirect(&RedirectRule {
+                from_path: "/old-page".to_string(),
+                to_path: "/new-page".to_string(),
+                status_code: 301,
+            })
+            .expect("put valid redirect");
+
+        let req = "GET /old-page HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let resp = send_raw_http(&cfg, storage, req);
+        assert!(resp.starts_with("HTTP/1.1 301 Moved Permanently"), "got: {resp}");
+        assert!(resp.contains("Location: /new-page\r\n"), "got: {resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_read_only_token_blocked_from_audit_logs_live() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_, plain_tok) = storage
+            .create_api_token("Reader", "Frontend", "read_only", vec![], None)
+            .expect("create read_only token");
+
+        let req_audit = format!(
+            "GET /api/v1/audit-logs HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {plain_tok}\r\n\r\n"
+        );
+        let resp_audit = send_raw_http(&cfg, Arc::clone(&storage), &req_audit);
+        assert!(resp_audit.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp_audit}");
+
+        let req_entries = format!(
+            "GET /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {plain_tok}\r\n\r\n"
+        );
+        let resp_entries = send_raw_http(&cfg, storage, &req_entries);
+        assert!(resp_entries.starts_with("HTTP/1.1 200 OK"), "got: {resp_entries}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

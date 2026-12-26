@@ -851,8 +851,22 @@ impl CmsStorage {
         let Some(val) = table.get(clean_email.as_str()).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let user: AdminUser = serde_json::from_str(val.value()).map_err(|e| e.to_string())?;
+        let mut user: AdminUser = serde_json::from_str(val.value()).map_err(|e| e.to_string())?;
         if verify_password(password, &user.password_hash) {
+            // Transparently upgrade legacy PBKDF2 hashes to Argon2id on successful sign-in
+            if crate::crypto::needs_password_rehash(&user.password_hash) {
+                if let Ok(new_hash) = hash_password(password) {
+                    user.password_hash = new_hash;
+                    if let Ok(serialized) = serde_json::to_string(&user) {
+                        if let Ok(w) = self.cms_db.begin_write() {
+                            if let Ok(mut wt) = w.open_table(ADMIN_USERS_TABLE) {
+                                let _ = wt.insert(clean_email.as_str(), serialized.as_str());
+                            }
+                            let _ = w.commit();
+                        }
+                    }
+                }
+            }
             Ok(Some(user))
         } else {
             Ok(None)
