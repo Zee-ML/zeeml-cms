@@ -93,6 +93,11 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            match updater::run_boot_migration_guard(&cfg.data_dir, &store) {
+                Ok(Some(msg)) => println!("[zeeml-cms] {msg}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("[zeeml-cms] WARNING: {e}"),
+            }
             if let Err(e) = server::run_server(cfg, store) {
                 eprintln!("[zeeml-cms] Server error: {e}");
                 std::process::exit(1);

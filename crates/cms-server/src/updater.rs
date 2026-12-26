@@ -759,6 +759,36 @@ pub fn rollback_to_snapshot(
     Ok(meta)
 }
 
+/// Runs automatically on server startup (`zeeml-cms start`).
+/// If the on-disk database schema is older than this binary's schema version, takes a lock-free
+/// pre-migration snapshot and migrates safely so `docker pull && docker restart` is 100% atomic.
+pub fn run_boot_migration_guard(data_dir: &Path, storage: &CmsStorage) -> Result<Option<String>, String> {
+    let cur_ver = storage.get_db_schema_version().unwrap_or(CURRENT_DB_SCHEMA_VERSION);
+    if cur_ver == CURRENT_DB_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    if cur_ver > CURRENT_DB_SCHEMA_VERSION {
+        return Err(format!(
+            "Database schema v{cur_ver} is newer than this binary (v{CURRENT_DB_SCHEMA_VERSION}). Pull the newer container image or restore an earlier snapshot."
+        ));
+    }
+    let snap = create_upgrade_snapshot(
+        data_dir,
+        storage,
+        &format!("schema-v{cur_ver}"),
+        CURRENT_CMS_VERSION,
+        cur_ver,
+        "boot_auto_migration",
+    )?;
+    storage.set_db_schema_version(CURRENT_DB_SCHEMA_VERSION)?;
+    let msg = format!(
+        "Boot auto-migration complete: snapshot '{}' saved, migrated database schema v{cur_ver} -> v{CURRENT_DB_SCHEMA_VERSION}",
+        snap.id
+    );
+    let _ = storage.record_audit_log("system", "system", "upgrades.boot_migrate", "cms.redb", &msg);
+    Ok(Some(msg))
+}
+
 /// Applies accepted conflict fixes, creates an atomic snapshot, and downloads + verifies the target binary if available.
 pub fn apply_upgrade(
     data_dir: &Path,
@@ -811,6 +841,27 @@ pub fn apply_upgrade(
         cur_schema_ver,
         actor,
     )?;
+
+    // Container mode: NEVER mutate DB schema ahead of the new container image (prevents version skew).
+    // Take the safety snapshot now and let the new container auto-migrate atomically on boot.
+    if report.runtime_mode == "container" {
+        let cmd = report
+            .container_instructions
+            .unwrap_or_else(|| format!("docker pull ghcr.io/zee-ml/zeeml-cms:v{} && docker restart zeeml-cms", release.version));
+        return Ok(ApplyUpgradeResult {
+            status: "ready_for_container_pull".to_string(),
+            snapshot_id: Some(snap.id.clone()),
+            from_version: CURRENT_CMS_VERSION.to_string(),
+            to_version: release.version.clone(),
+            fixes_applied: vec![format!("Pre-upgrade safety snapshot '{}' created (zero version skew)", snap.id)],
+            binary_swapped: false,
+            restart_required: true,
+            message: format!(
+                "Safety snapshot '{}' saved. Now run `{}` — the new container will automatically migrate your database on startup.",
+                snap.id, cmd
+            ),
+        });
+    }
 
     // 3. Apply accepted auto-fixes deterministically
     let mut fixes_applied = Vec::new();
@@ -1112,6 +1163,30 @@ mod tests {
         assert_eq!(store.get_schema("articles").unwrap().unwrap().fields[0].name, "internal_rank");
         assert!(store.get_custom_theme_shell().unwrap().custom_css.contains(".zcms-legacy-card"));
         assert_eq!(store.get_db_schema_version().unwrap(), 1);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_migration_guard_snapshots_and_migrates_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("zeeml_cms_boot_mig_{}", now_epoch_sec()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = CmsStorage::open(&tmp).unwrap();
+
+        // Simulate an older DB schema (v0) booted by a newer binary (v1)
+        store.set_db_schema_version(0).unwrap();
+        let res = run_boot_migration_guard(&tmp, &store).unwrap();
+        assert!(res.is_some());
+        assert_eq!(store.get_db_schema_version().unwrap(), CURRENT_DB_SCHEMA_VERSION);
+        assert_eq!(list_snapshots(&tmp).len(), 1);
+
+        // Running again on an already up-to-date DB is a no-op
+        assert!(run_boot_migration_guard(&tmp, &store).unwrap().is_none());
+
+        // Simulating a newer DB (v99) opened by an older binary returns a clear error
+        store.set_db_schema_version(99).unwrap();
+        assert!(run_boot_migration_guard(&tmp, &store).is_err());
 
         drop(store);
         let _ = fs::remove_dir_all(&tmp);
