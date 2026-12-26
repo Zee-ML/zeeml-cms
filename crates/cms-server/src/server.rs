@@ -546,6 +546,32 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Lin
     }
 }
 
+/// Resolves the effective client IP for login rate limiting and crawl analytics.
+/// Only trusts `X-Forwarded-For` / `X-Real-IP` when the direct TCP peer is a loopback
+/// reverse proxy (`127.0.0.1` or `::1`), preventing direct external IP spoofing.
+fn resolve_client_ip(
+    socket_ip: Option<std::net::IpAddr>,
+    xff: Option<&str>,
+    x_real_ip: Option<&str>,
+) -> String {
+    let is_loopback = socket_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+    if is_loopback {
+        if let Some(raw_xff) = xff {
+            if let Some(first) = raw_xff.split(',').next().map(|s| s.trim()) {
+                if first.parse::<std::net::IpAddr>().is_ok() {
+                    return first.to_string();
+                }
+            }
+        }
+        if let Some(real) = x_real_ip.map(|s| s.trim()) {
+            if real.parse::<std::net::IpAddr>().is_ok() {
+                return real.to_string();
+            }
+        }
+    }
+    socket_ip.map(|ip| ip.to_string()).unwrap_or_default()
+}
+
 pub(crate) fn handle_connection(
     mut stream: TcpStream,
     cfg: &CmsConfig,
@@ -555,10 +581,7 @@ pub(crate) fn handle_connection(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let peer_ip = stream
-        .peer_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_default();
+    let socket_ip = stream.peer_addr().ok().map(|a| a.ip());
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let request_line = match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES)? {
@@ -585,6 +608,8 @@ pub(crate) fn handle_connection(
     let mut cookie_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
     let mut host_header: Option<String> = None;
+    let mut xff_header: Option<String> = None;
+    let mut x_real_ip_header: Option<String> = None;
     let mut header_count: usize = 0;
 
     loop {
@@ -621,9 +646,15 @@ pub(crate) fn handle_connection(
                 origin_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("host") {
                 host_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("x-forwarded-for") {
+                xff_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("x-real-ip") {
+                x_real_ip_header = Some(val.to_string());
             }
         }
     }
+
+    let peer_ip = resolve_client_ip(socket_ip, xff_header.as_deref(), x_real_ip_header.as_deref());
 
     // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
     if method == "GET" && (path == "/admin" || path == "/admin/") {
@@ -2562,5 +2593,24 @@ mod security_tests {
         limiter.clear_key("ip:127.0.0.1");
         limiter.clear_key("email:test@example.com");
         assert!(limiter.check_locked(&keys).is_none());
+    }
+
+    #[test]
+    fn proxy_ip_resolution_trusts_only_loopback_proxies() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ext: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(Some(lo), Some("203.0.113.10, 127.0.0.1"), None),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            resolve_client_ip(Some(lo), None, Some("203.0.113.20")),
+            "203.0.113.20"
+        );
+        // External direct peer must NOT be able to spoof X-Forwarded-For
+        assert_eq!(
+            resolve_client_ip(Some(ext), Some("1.2.3.4"), Some("5.6.7.8")),
+            "198.51.100.42"
+        );
     }
 }
