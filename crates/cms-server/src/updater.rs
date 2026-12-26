@@ -228,7 +228,7 @@ pub fn verify_manifest_signature(
 
     verifying
         .verify(manifest.payload_json.as_bytes(), &sig)
-        .map_err(|_| "Security Error: Release manifest Ed25519 signature verification failed!".to_string())?;
+        .map_err(|_| "Security check failed: the release manifest signature could not be verified. The update was blocked to protect your site. Verify your release key or try again later.".to_string())?;
 
     manifest.parse_payload()
 }
@@ -333,20 +333,20 @@ fn fetch_bytes_http(
     let (is_https, host, port, path) = parse_url(url, require_https)?;
     let lower = host.to_ascii_lowercase();
     if !allow_local && (lower == "localhost" || lower.ends_with(".local")) {
-        return Err("Blocked localhost/.local update URL (SSRF guard)".to_string());
+        return Err("Blocked local network update URL for security. Use a public https:// release server in production mode.".to_string());
     }
     let addrs: Vec<SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .map_err(|_| format!("Could not reach update server '{host}'. Check your internet connection, or set ZEEML_CMS_UPDATE_URL if you use a private release mirror."))?
         .collect();
     let addr = addrs
         .into_iter()
         .find(|a| allow_local || is_ssrf_safe_ip(a.ip()))
-        .ok_or_else(|| "Resolved update IP is private/loopback/reserved (SSRF guard)".to_string())?;
+        .ok_or_else(|| format!("Blocked update server '{host}' because it resolved to a private or local network address. Use a public https:// release server."))?;
 
     let timeout = Duration::from_secs(FETCH_TIMEOUT_SECS);
     let tcp = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("Failed connecting to update server: {e}"))?;
+        .map_err(|_| format!("Could not connect to update server '{host}:{port}' (timed out or refused). Check your internet/firewall settings and try again."))?;
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
 
@@ -391,8 +391,11 @@ fn fetch_bytes_http(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
+    if status == 404 {
+        return Err(format!("No release feed was found at '{host}' (HTTP 404). No public upgrades are published at this URL yet, or your ZEEML_CMS_UPDATE_URL needs updating."));
+    }
     if status != 200 {
-        return Err(format!("Update server returned HTTP {status}"));
+        return Err(format!("Update server '{host}' returned HTTP {status}. Please try again in a few minutes or check your release feed URL."));
     }
     let body = raw[split_pos + 4..].to_vec();
     if body.len() > max_bytes {

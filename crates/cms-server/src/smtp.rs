@@ -153,16 +153,16 @@ pub fn send_smtp_email(
     let started = Instant::now();
     let addrs: Vec<SocketAddr> = (host, cfg.port)
         .to_socket_addrs()
-        .map_err(|e| format!("SMTP DNS resolution failed: {e}"))?
+        .map_err(|_| format!("Could not find mail server '{host}'. Check the SMTP Host spelling and your internet connection in Settings → Team, Access & Email."))?
         .collect();
     let addr = addrs
         .into_iter()
         .find(|a| allow_local_for_test || is_ssrf_safe_ip(a.ip()))
-        .ok_or_else(|| "Resolved SMTP IP is private/loopback/reserved (SSRF guard)".to_string())?;
+        .ok_or_else(|| format!("Blocked mail server '{host}' because it resolves to a private/local address. Use a public SMTP provider host."))?;
 
     let timeout = Duration::from_secs(SMTP_TIMEOUT_SECS);
     let mut tcp = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("SMTP connect failed: {e}"))?;
+        .map_err(|_| format!("Could not connect to mail server '{host}:{}'. Verify the SMTP port (587 for STARTTLS or 465 for SSL) and firewall rules.", cfg.port))?;
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
 

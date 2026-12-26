@@ -84,25 +84,138 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
-function showToast(msg) {
+function formatFriendlyError(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { title: 'Action could not be completed', detail: 'Please try again or refresh the page.' };
+  const lower = s.toLowerCase();
+  if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
+    return {
+      title: 'Cannot reach the CMS server',
+      detail: 'Make sure the ZeeML CMS server is running, then refresh this page and try again.'
+    };
+  }
+  if (lower.includes('dns resolution failed') || lower.includes('no such host') || lower.includes('could not reach update server')) {
+    return {
+      title: 'Update server unreachable',
+      detail: s.includes('Check your internet')
+        ? s
+        : 'Could not reach the ZeeML release server. Check your internet connection, or set ZEEML_CMS_UPDATE_URL if you host a private mirror.'
+    };
+  }
+  if (lower.includes('too many failed login attempts') || lower.includes('http 429')) {
+    return {
+      title: 'Too many attempts',
+      detail: s
+    };
+  }
+  if (lower.includes('payload too large') || lower.includes('http 413')) {
+    return {
+      title: 'File is too large',
+      detail: 'Reduce the file size (images up to 5 MB, PDFs up to 20 MB, audio up to 25 MB, videos up to 50 MB) and try uploading again.'
+    };
+  }
+  if (lower.includes('forbidden: role')) {
+    return {
+      title: 'Permission required',
+      detail: `${s}. Sign in with a Super Admin or Editor account to perform this action.`
+    };
+  }
+  if (lower.includes('cross-origin write blocked') || lower.includes('csrf')) {
+    return {
+      title: 'Security check blocked request',
+      detail: 'Reload the dashboard directly from its own URL and try again.'
+    };
+  }
+  if (lower.includes('ssrf') || lower.includes('private/loopback') || lower.includes('blocked local')) {
+    return {
+      title: 'URL blocked for security',
+      detail: 'Local or private network URLs are blocked. Please enter a public https:// URL.'
+    };
+  }
+  if (lower.includes('custom html shell disallows')) {
+    return {
+      title: 'Unsafe HTML blocked',
+      detail: `${s}. Remove scripts, iframes, or inline event handlers (like onclick/onload) and save again.`
+    };
+  }
+  if (lower.includes('invalid') && lower.includes('json')) {
+    return {
+      title: 'Invalid input format',
+      detail: 'Check that all required fields are filled out properly and try again.'
+    };
+  }
+  return { title: '', detail: s };
+}
+
+function showToast(msg, kind = 'auto') {
   const el = $('zcms-toast');
-  el.textContent = msg;
-  el.classList.remove('is-hidden');
+  if (!el) return;
+  const raw = String(msg || '');
+  const lower = raw.toLowerCase();
+  let resolvedKind = kind;
+  if (resolvedKind === 'auto') {
+    if (
+      lower.includes('failed') ||
+      lower.includes('error') ||
+      lower.includes('invalid') ||
+      lower.includes('could not') ||
+      lower.includes('blocked') ||
+      lower.includes('forbidden') ||
+      lower.includes('unauthorized') ||
+      lower.includes('not found') ||
+      lower.includes('security check') ||
+      lower.includes('denied') ||
+      lower.includes('rejected')
+    ) {
+      resolvedKind = 'error';
+    } else if (lower.includes('warning') || lower.includes('aborted') || lower.includes('cancelled')) {
+      resolvedKind = 'warn';
+    } else if (
+      lower.includes('saved') ||
+      lower.includes('created') ||
+      lower.includes('deleted') ||
+      lower.includes('updated') ||
+      lower.includes('restored') ||
+      lower.includes('complete') ||
+      lower.includes('copied') ||
+      lower.includes('verified') ||
+      lower.includes('latest version')
+    ) {
+      resolvedKind = 'ok';
+    } else {
+      resolvedKind = 'info';
+    }
+  }
+
+  el.classList.remove('is-hidden', 'zcms-toast-error', 'zcms-toast-warn', 'zcms-toast-ok');
+  if (resolvedKind === 'error') el.classList.add('zcms-toast-error');
+  else if (resolvedKind === 'warn') el.classList.add('zcms-toast-warn');
+  else if (resolvedKind === 'ok') el.classList.add('zcms-toast-ok');
+
+  const display = resolvedKind === 'error' ? formatFriendlyError(raw) : { title: '', detail: raw };
+  el.innerHTML = `<div style="flex:1">${display.title ? `<div style="font-weight:700;margin-bottom:.15rem">${escapeAttr(display.title)}</div>` : ''}<div>${escapeAttr(display.detail)}</div></div><button type="button" class="zcms-toast-close" aria-label="Dismiss notification">&times;</button>`;
+  el.querySelector('.zcms-toast-close')?.addEventListener('click', () => el.classList.add('is-hidden'));
+
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.add('is-hidden'), 2600);
+  const ttl = resolvedKind === 'error' || resolvedKind === 'warn' ? 8500 : 3200;
+  showToast._t = setTimeout(() => el.classList.add('is-hidden'), ttl);
 }
 
 async function apiJson(url, opts = {}) {
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts
-  });
-  const data = await res.json().catch(() => ({ status: 'error', error: `HTTP ${res.status}` }));
-  if (res.status === 401 && !url.startsWith('/api/v1/auth/')) {
-    showAuthOverlay('login', 'Session expired or unauthorized. Please sign in.');
+  try {
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      ...opts
+    });
+    const data = await res.json().catch(() => ({ status: 'error', error: `Server returned HTTP ${res.status}. Please try again.` }));
+    if (res.status === 401 && !url.startsWith('/api/v1/auth/')) {
+      showAuthOverlay('login', 'Your session expired. Please sign in again to continue.');
+    }
+    return data;
+  } catch (_) {
+    return { status: 'error', error: 'Failed to fetch: cannot reach the CMS server.' };
   }
-  return data;
 }
 
 function showAuthOverlay(mode = 'login', errMsg = '') {
@@ -3319,7 +3432,20 @@ function wireEvents() {
     }
   });
 
-  $('upg-refresh-btn')?.addEventListener('click', () => loadUpgradeStatus());
+  const setUpgradeAlert = (msg, isInfo = false) => {
+    const box = $('upg-status-alert');
+    if (!box) return;
+    if (!msg) {
+      box.classList.add('is-hidden');
+      box.innerHTML = '';
+      return;
+    }
+    const f = formatFriendlyError(msg);
+    box.classList.remove('is-hidden');
+    box.classList.toggle('is-info', isInfo);
+    box.innerHTML = `${f.title ? `<strong>${escapeAttr(f.title)}:</strong> ` : ''}${escapeAttr(f.detail)}`;
+  };
+  $('upg-refresh-btn')?.addEventListener('click', () => { setUpgradeAlert(''); loadUpgradeStatus(); });
   $('upg-save-settings-btn')?.addEventListener('click', async () => {
     const channel = $('upg-channel').value;
     const check_mode = $('upg-check-mode').value;
@@ -3327,31 +3453,44 @@ function wireEvents() {
       method: 'POST',
       body: JSON.stringify({ channel, check_mode })
     });
-    showToast(res.status === 'ok' ? 'Upgrade controls saved' : (res.error || 'Failed saving upgrade settings'));
+    if (res.status === 'ok') {
+      setUpgradeAlert('');
+      showToast('Upgrade controls saved', 'ok');
+    } else {
+      setUpgradeAlert(res.error || 'Could not save upgrade settings.');
+      showToast(res.error || 'Could not save upgrade settings.', 'error');
+    }
     await loadUpgradeStatus();
   });
   $('upg-check-btn')?.addEventListener('click', async () => {
-    showToast('Checking signed ZeeML release manifest...');
+    setUpgradeAlert('Checking the signed ZeeML release feed...', true);
     const res = await apiJson('/api/v1/system/upgrades/check', { method: 'POST', body: '{}' });
     if (res.status === 'ok') {
-      showToast(res.upgrade_available ? `Verified update v${res.latest_release?.version} available!` : 'You are running the latest version.');
+      setUpgradeAlert('');
+      showToast(res.upgrade_available ? `Verified update v${res.latest_release?.version} is available! Click Run Pre-Flight Check to review.` : 'You are running the latest verified version.', 'ok');
       await loadUpgradeStatus();
     } else {
-      showToast(res.error || 'Could not reach release manifest');
+      const err = res.error || 'Could not reach the release feed. Check your internet connection or release URL.';
+      setUpgradeAlert(err);
+      showToast(err, 'error');
     }
   });
   $('upg-preflight-btn')?.addEventListener('click', async () => {
     const res = await apiJson('/api/v1/system/upgrades/preflight', { method: 'POST', body: '{}' });
     if (res.status === 'ok' && res.report) {
+      setUpgradeAlert('');
       renderPreflightReport(res.report);
-      showToast('Pre-flight check complete');
+      showToast('Pre-flight compatibility check complete.', 'ok');
     } else {
-      showToast(res.error || 'Pre-flight check failed');
+      const err = res.error || 'Click Check for Updates first before running the pre-flight check.';
+      setUpgradeAlert(err);
+      showToast(err, 'error');
     }
   });
   $('upg-reject-all-btn')?.addEventListener('click', () => {
     $('upg-preflight-card')?.classList.add('is-hidden');
-    showToast('Upgrade rejected — zero changes were made.');
+    setUpgradeAlert('Upgrade cancelled. Your site and database were not changed.', true);
+    showToast('Upgrade rejected — zero changes were made.', 'warn');
   });
   $('upg-apply-btn')?.addEventListener('click', async () => {
     const decisions = state.upgradeDecisions || {};
@@ -3360,11 +3499,14 @@ function wireEvents() {
       body: JSON.stringify({ decisions })
     });
     if (res.status === 'ok' && res.result) {
-      showToast(res.result.message || `Upgrade status: ${res.result.status}`);
+      setUpgradeAlert(res.result.message, true);
+      showToast(res.result.message || `Upgrade status: ${res.result.status}`, res.result.status === 'aborted' ? 'warn' : 'ok');
       $('upg-preflight-card')?.classList.add('is-hidden');
       await loadUpgradeStatus();
     } else {
-      showToast(res.error || 'Upgrade failed');
+      const err = res.error || 'Upgrade could not be applied. Your site was not modified.';
+      setUpgradeAlert(err);
+      showToast(err, 'error');
     }
   });
 
