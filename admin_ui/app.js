@@ -282,7 +282,7 @@ async function tryInitWasm() {
     const { instance } = await WebAssembly.instantiate(bytes, {});
     if (instance.exports.cms_render_and_audit && instance.exports.cms_alloc) {
       state.wasm = instance.exports;
-      $('zcms-wasm-badge').textContent = 'Preview: Wasm Native';
+      $('zcms-wasm-badge').textContent = 'Instant Preview';
     }
   } catch (_) {}
 }
@@ -634,7 +634,7 @@ function renderHome() {
   </li>`).join('');
 
   $('zcms-home-checklist').querySelectorAll('button[data-jump-tab]').forEach((b) => {
-    b.addEventListener('click', () => document.querySelector(`.zcms-tab[data-tab="${b.dataset.jumpTab}"]`)?.click());
+    b.addEventListener('click', () => navigateTo(b.dataset.jumpTab));
   });
   $('zcms-home-recent').querySelectorAll('button[data-home-edit]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -1766,19 +1766,19 @@ async function refreshAll(selectSlug = null) {
     apiJson('/api/v1/seo/site-health'),
     apiJson('/api/v1/seo/crawler-pulse')
   ]);
-  $('zcms-engine-badge').textContent = `${health.engine} · ${health.entries} entries`;
+  $('zcms-engine-badge').textContent = `${health.entries} page${health.entries === 1 ? '' : 's'}`;
   const authBadge = $('zcms-auth-badge');
   if (authBadge) {
     if (state.authStatus.authenticated && state.authStatus.user) {
-      authBadge.textContent = `Admin · ${state.authStatus.user.email}`;
+      authBadge.textContent = `${state.authStatus.user.name || state.authStatus.user.email}`;
       authBadge.classList.remove('zcms-badge-warn');
       authBadge.classList.add('zcms-badge-ok');
     } else if (health.auth_protected) {
-      authBadge.textContent = `${health.env_mode === 'production' ? 'Prod' : 'Dev'} · Auth Protected`;
+      authBadge.textContent = 'Protected';
       authBadge.classList.remove('zcms-badge-warn');
       authBadge.classList.add('zcms-badge-ok');
     } else {
-      authBadge.textContent = `${health.env_mode === 'production' ? 'Prod · Fail-Closed' : 'Dev · Open (Setup Admin)'}`;
+      authBadge.textContent = 'Setup Admin';
       authBadge.classList.remove('zcms-badge-ok');
       authBadge.classList.add('zcms-badge-warn');
     }
@@ -1822,15 +1822,54 @@ async function refreshAll(selectSlug = null) {
   if (target) selectEntry(target);
 }
 
-function wireEvents() {
-  document.querySelectorAll('.zcms-tab').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('.zcms-tab').forEach((t) => t.classList.remove('is-active'));
-      document.querySelectorAll('.zcms-view').forEach((v) => v.classList.remove('is-active'));
-      tab.classList.add('is-active');
-      $(`tab-${tab.dataset.tab}`).classList.add('is-active');
-    });
+const TAB_TO_SECTION = {
+  home: { section: 'home', title: 'Home' },
+  content: { section: 'pages', title: 'Pages & Content' },
+  editor: { section: 'pages', title: 'Page Editor' },
+  schemas: { section: 'pages', title: 'Custom Data Types' },
+  media: { section: 'media', title: 'Media Library' },
+  templates: { section: 'design', title: 'Design · Templates' },
+  theme: { section: 'design', title: 'Design · Colors & Fonts' },
+  layout: { section: 'design', title: 'Design · Header & Footer' },
+  'site-health': { section: 'seo', title: 'SEO · Site Health' },
+  'crawler-pulse': { section: 'seo', title: 'SEO · Search & AI Visitors' },
+  redirects: { section: 'seo', title: 'SEO · URL Redirects' },
+  security: { section: 'settings', title: 'Settings · Team, Access & Email' },
+  integrations: { section: 'settings', title: 'Settings · Analytics & Webhooks' },
+  governance: { section: 'settings', title: 'Settings · Branding & Activity' },
+  headless: { section: 'settings', title: 'Settings · Developer API' }
+};
+
+function navigateTo(tabId) {
+  const meta = TAB_TO_SECTION[tabId] || TAB_TO_SECTION.home;
+  document.querySelectorAll('.zcms-nav-item').forEach((n) => {
+    n.classList.toggle('is-active', n.dataset.section === meta.section);
   });
+  document.querySelectorAll('.zcms-subnav-bar').forEach((bar) => {
+    bar.classList.toggle('is-hidden', bar.id !== `zcms-subnav-${meta.section}`);
+  });
+  document.querySelectorAll('.zcms-tab').forEach((t) => {
+    t.classList.toggle('is-active', t.dataset.tab === tabId);
+  });
+  document.querySelectorAll('.zcms-view').forEach((v) => {
+    v.classList.toggle('is-active', v.id === `tab-${tabId}`);
+  });
+  if ($('zcms-page-title')) $('zcms-page-title').textContent = meta.title;
+  document.body.classList.remove('nav-open');
+}
+
+function wireEvents() {
+  document.querySelectorAll('.zcms-nav-item').forEach((item) => {
+    item.addEventListener('click', () => navigateTo(item.dataset.defaultTab || 'home'));
+  });
+  document.querySelectorAll('.zcms-tab').forEach((tab) => {
+    tab.addEventListener('click', () => navigateTo(tab.dataset.tab));
+  });
+  document.querySelectorAll('button[data-jump-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => navigateTo(btn.dataset.jumpTab));
+  });
+  $('zcms-menu-toggle')?.addEventListener('click', () => document.body.classList.toggle('nav-open'));
+  $('zcms-nav-backdrop')?.addEventListener('click', () => document.body.classList.remove('nav-open'));
 
   document.querySelectorAll('.zcms-subtab').forEach((btn) => {
     btn.addEventListener('click', () => {
