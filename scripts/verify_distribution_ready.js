@@ -182,11 +182,11 @@ async function main() {
       record('G4', 'Artifact URL Parity', 'FAIL', 'Cannot verify artifacts until G1 signed manifest is live');
     }
 
-    // G2: Live Website Pages
+    // G2: Live Website Pages & GitHub Releases Changelog (zero direct .exe links on zeeml.com)
     const siteUrls = [
       'https://zeeml.com/cms',
       'https://zeeml.com/docs/cms-quickstart',
-      'https://zeeml.com/cms/changelog',
+      'https://github.com/Zee-ML/zeeml-cms/releases',
     ];
     const failedUrls = [];
     for (const u of siteUrls) {
