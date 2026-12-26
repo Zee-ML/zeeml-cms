@@ -854,17 +854,46 @@ function renderP3Settings() {
 function applyBranding() {
   const b = state.branding || { app_title: 'ZeeML CMS' };
   const title = b.app_title || 'ZeeML CMS';
-  if ($('zcms-brand-title')) $('zcms-brand-title').textContent = title;
-  if ($('zcms-auth-app-title')) $('zcms-auth-app-title').textContent = title;
+  const isDefaultTitle = title.trim() === 'ZeeML CMS';
+  const titleEl = $('zcms-brand-title');
+  const pillEl = $('zcms-brand-pill');
   const ml = $('zcms-brand-logo');
   if (ml) {
-    if (b.menu_logo_url) { ml.src = b.menu_logo_url; ml.classList.remove('is-hidden'); }
-    else { ml.classList.add('is-hidden'); }
+    if (b.menu_logo_url) {
+      ml.src = b.menu_logo_url;
+      ml.classList.remove('is-hidden');
+      titleEl?.classList.remove('is-hidden');
+      if (titleEl) titleEl.textContent = title;
+      pillEl?.classList.add('is-hidden');
+    } else if (isDefaultTitle) {
+      ml.src = '/admin/brand-lockup.svg';
+      ml.classList.remove('is-hidden');
+      titleEl?.classList.add('is-hidden');
+      pillEl?.classList.remove('is-hidden');
+    } else {
+      ml.classList.add('is-hidden');
+      titleEl?.classList.remove('is-hidden');
+      if (titleEl) titleEl.textContent = title;
+      pillEl?.classList.add('is-hidden');
+    }
   }
+  const authTitleEl = $('zcms-auth-app-title');
   const al = $('zcms-auth-logo');
   if (al) {
-    if (b.auth_logo_url) { al.src = b.auth_logo_url; al.classList.remove('is-hidden'); }
-    else { al.classList.add('is-hidden'); }
+    if (b.auth_logo_url) {
+      al.src = b.auth_logo_url;
+      al.classList.remove('is-hidden');
+      authTitleEl?.classList.toggle('is-hidden', isDefaultTitle);
+      if (authTitleEl) authTitleEl.textContent = title;
+    } else if (isDefaultTitle) {
+      al.src = '/admin/brand-lockup.svg';
+      al.classList.remove('is-hidden');
+      authTitleEl?.classList.add('is-hidden');
+    } else {
+      al.classList.add('is-hidden');
+      authTitleEl?.classList.remove('is-hidden');
+      if (authTitleEl) authTitleEl.textContent = title;
+    }
   }
   if ($('wl-title')) $('wl-title').value = title;
   if ($('wl-menu-logo')) $('wl-menu-logo').value = b.menu_logo_url || '';

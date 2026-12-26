@@ -28,6 +28,8 @@ use zeeml_cms_core::{
 const EMBED_ADMIN_HTML: &str = include_str!("../../../admin_ui/index.html");
 const EMBED_ADMIN_JS: &str = include_str!("../../../admin_ui/app.js");
 const EMBED_ADMIN_CSS: &str = include_str!("../../../admin_ui/styles.css");
+const EMBED_BRAND_LOCKUP_SVG: &str = include_str!("../../../admin_ui/brand-lockup.svg");
+const EMBED_BRAND_FAVICON_SVG: &str = include_str!("../../../admin_ui/brand-favicon.svg");
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
 impl Drop for ActiveConnGuard {
@@ -635,6 +637,14 @@ pub(crate) fn handle_connection(
     if method == "GET" && path == "/admin/styles.css" {
         let css = load_admin_asset(cfg, "styles.css", EMBED_ADMIN_CSS);
         return write_text(&mut stream, 200, "text/css; charset=utf-8", &css, true, None);
+    }
+    if method == "GET" && path == "/admin/brand-lockup.svg" {
+        let svg = load_admin_asset(cfg, "brand-lockup.svg", EMBED_BRAND_LOCKUP_SVG);
+        return write_bytes(&mut stream, 200, "image/svg+xml", svg.as_bytes(), true, Some("public, max-age=86400"), None);
+    }
+    if method == "GET" && (path == "/admin/brand-favicon.svg" || path == "/favicon.svg") {
+        let svg = load_admin_asset(cfg, "brand-favicon.svg", EMBED_BRAND_FAVICON_SVG);
+        return write_bytes(&mut stream, 200, "image/svg+xml", svg.as_bytes(), true, Some("public, max-age=86400"), None);
     }
     if method == "GET" && path == "/admin/cms_core.wasm" {
         let wasm_candidates = [
