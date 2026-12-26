@@ -579,6 +579,54 @@ impl CmsStorage {
         Ok(())
     }
 
+    // ---- Upgrade Settings & Schema Version ----
+
+    pub fn get_db_schema_version(&self) -> Result<u32, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+        if let Some(val) = table.get("db_schema_version").map_err(|e| e.to_string())? {
+            Ok(val.value().trim().parse::<u32>().unwrap_or(crate::updater::CURRENT_DB_SCHEMA_VERSION))
+        } else {
+            Ok(crate::updater::CURRENT_DB_SCHEMA_VERSION)
+        }
+    }
+
+    pub fn set_db_schema_version(&self, ver: u32) -> Result<(), String> {
+        let s = ver.to_string();
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+            table
+                .insert("db_schema_version", s.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_upgrade_settings(&self) -> Result<crate::updater::UpgradeSettings, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+        if let Some(val) = table.get("upgrade_settings").map_err(|e| e.to_string())? {
+            serde_json::from_str(val.value()).map_err(|e| e.to_string())
+        } else {
+            Ok(crate::updater::UpgradeSettings::default())
+        }
+    }
+
+    pub fn set_upgrade_settings(&self, cfg: &crate::updater::UpgradeSettings) -> Result<(), String> {
+        let serialized = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+            table
+                .insert("upgrade_settings", serialized.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn get_site_layout(&self) -> Result<SiteLayout, String> {
         let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
         let table = r.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;

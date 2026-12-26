@@ -18,6 +18,10 @@ pub struct CmsConfig {
     pub ai_sidecar_url: Option<String>,
     /// Optional fail-open TTS sidecar URL (e.g., M42-Orion). None by default (Guardrail #8).
     pub tts_sidecar_url: Option<String>,
+    /// Signed release manifest URL (defaults to https://releases.zeeml.com/cms/releases.json).
+    pub update_manifest_url: String,
+    /// Optional Ed25519 public key hex override for custom/staging release signing.
+    pub update_pubkey_hex: Option<String>,
 }
 
 impl CmsConfig {
@@ -63,6 +67,13 @@ impl CmsConfig {
         let tts_sidecar_url = std::env::var("ZEEML_TTS_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let update_manifest_url = std::env::var("ZEEML_CMS_UPDATE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://releases.zeeml.com/cms/releases.json".to_string());
+        let update_pubkey_hex = std::env::var("ZEEML_CMS_UPDATE_PUBKEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
 
         Self {
             host,
@@ -78,6 +89,8 @@ impl CmsConfig {
             api_token,
             ai_sidecar_url,
             tts_sidecar_url,
+            update_manifest_url,
+            update_pubkey_hex,
         }
     }
 }

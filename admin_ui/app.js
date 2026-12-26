@@ -1936,6 +1936,7 @@ const TAB_TO_SECTION = {
   security: { section: 'settings', title: 'Settings · Team, Access & Email' },
   integrations: { section: 'settings', title: 'Settings · Analytics & Webhooks' },
   governance: { section: 'settings', title: 'Settings · Branding & Activity' },
+  upgrades: { section: 'settings', title: 'Settings · Upgrades & Versions' },
   headless: { section: 'settings', title: 'Settings · Developer API' }
 };
 
@@ -1960,6 +1961,136 @@ function navigateTo(tabId) {
   });
   if ($('zcms-page-title')) $('zcms-page-title').textContent = meta.title;
   document.body.classList.remove('nav-open');
+  if (tabId === 'upgrades') loadUpgradeStatus();
+}
+
+async function loadUpgradeStatus() {
+  const res = await apiJson('/api/v1/system/upgrades/status');
+  if (res.status !== 'ok') {
+    if ($('upg-active-meta')) $('upg-active-meta').textContent = res.error || 'Super Admin access required to view upgrade controls.';
+    return;
+  }
+  state.upgradeStatus = res;
+  renderUpgrades();
+}
+
+function renderUpgrades() {
+  const st = state.upgradeStatus;
+  if (!st) return;
+  if ($('upg-active-badge')) $('upg-active-badge').textContent = `v${st.active_version}`;
+  if ($('upg-active-meta')) {
+    $('upg-active-meta').innerHTML = `
+      <div><strong>Engine:</strong> ZeeML CMS v${escapeAttr(st.active_version)}</div>
+      <div><strong>Database Schema:</strong> v${escapeAttr(String(st.db_schema_version || 1))}</div>
+      <div><strong>Runtime:</strong> ${escapeAttr(st.runtime_mode || 'native')} (${escapeAttr(st.platform_key || 'unknown')})</div>
+      <div><strong>Last Checked:</strong> ${escapeAttr(formatEpoch(st.last_checked_epoch))}</div>
+    `;
+  }
+  if ($('upg-channel')) $('upg-channel').value = st.channel || 'stable';
+  if ($('upg-check-mode')) $('upg-check-mode').value = st.check_mode || 'manual';
+  if ($('upg-manifest-url')) $('upg-manifest-url').value = st.manifest_url || '';
+
+  const rel = st.latest_release;
+  const badge = $('upg-latest-badge');
+  const meta = $('upg-latest-meta');
+  const hiList = $('upg-latest-highlights');
+  if (rel) {
+    if (st.upgrade_available) {
+      badge.textContent = `v${rel.version} Available${rel.security_release ? ' · Security' : ''}`;
+      badge.className = 'zcms-badge zcms-badge-warn';
+      meta.innerHTML = `Signed Ed25519 release <strong>v${escapeAttr(rel.version)}</strong> (${escapeAttr(rel.released_at)}). Click <strong>Run Pre-Flight Check</strong> to inspect compatibility before upgrading.`;
+    } else {
+      badge.textContent = `Up to Date (v${rel.version})`;
+      badge.className = 'zcms-badge zcms-badge-ok';
+      meta.innerHTML = `You are running the latest verified release on the <strong>${escapeAttr(st.channel)}</strong> channel.`;
+    }
+    if (hiList) {
+      hiList.innerHTML = (rel.highlights || []).map((h) => `<li style="cursor:default">• ${escapeAttr(h)}</li>`).join('');
+    }
+  } else {
+    badge.textContent = 'Not Checked';
+    badge.className = 'zcms-badge zcms-badge-subtle';
+    meta.innerHTML = 'Click <strong>Check for Updates</strong> to fetch and verify the signed ZeeML release manifest.';
+    if (hiList) hiList.innerHTML = '';
+  }
+
+  const snaps = st.snapshots || [];
+  if ($('upg-snapshots-body')) {
+    $('upg-snapshots-body').innerHTML = snaps.length
+      ? snaps.map((s) => `<tr>
+          <td><code>${escapeAttr(s.id)}</code></td>
+          <td>${escapeAttr(formatEpoch(s.created_at_epoch))}</td>
+          <td>v${escapeAttr(s.from_version)} → v${escapeAttr(s.to_version)}</td>
+          <td>${Math.round((s.db_size_bytes || 0) / 1024)} KB</td>
+          <td><button type="button" class="zcms-btn zcms-btn-danger" data-upg-rollback="${escapeAttr(s.id)}">Rollback</button></td>
+        </tr>`).join('')
+      : '<tr><td colspan="5" class="zcms-muted">No pre-upgrade snapshots yet. A snapshot is automatically created before every upgrade.</td></tr>';
+    $('upg-snapshots-body').querySelectorAll('button[data-upg-rollback]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.upgRollback;
+        if (!confirm(`Restore pre-upgrade snapshot "${id}"? This reverts cms.redb to its pre-upgrade state.`)) return;
+        const r = await apiJson('/api/v1/system/upgrades/rollback', { method: 'POST', body: JSON.stringify({ snapshot_id: id }) });
+        showToast(r.status === 'ok' ? r.message : (r.error || 'Rollback failed'));
+        await loadUpgradeStatus();
+      });
+    });
+  }
+}
+
+function renderPreflightReport(report) {
+  state.preflightReport = report;
+  state.upgradeDecisions = {};
+  const card = $('upg-preflight-card');
+  if (!card) return;
+  card.classList.remove('is-hidden');
+  $('upg-preflight-summary').textContent = report.summary || '';
+  const badge = $('upg-preflight-badge');
+  const conflicts = report.conflicts || [];
+  badge.textContent = conflicts.length ? `${conflicts.length} Item(s) to Review` : '0 Conflicts · Safe';
+  badge.className = conflicts.some((c) => c.severity === 'critical')
+    ? 'zcms-badge zcms-badge-warn'
+    : 'zcms-badge zcms-badge-ok';
+
+  if (report.container_instructions) {
+    $('upg-container-box')?.classList.remove('is-hidden');
+    if ($('upg-container-cmd')) $('upg-container-cmd').textContent = report.container_instructions;
+  } else {
+    $('upg-container-box')?.classList.add('is-hidden');
+  }
+
+  const list = $('upg-conflicts-list');
+  if (!conflicts.length) {
+    list.innerHTML = '<div style="padding:.75rem;border:1px solid #bbf7d0;background:#f0fdf4;border-radius:8px;color:#166534">No conflicts detected. Your database, content types, and custom theme are 100% compatible with this release.</div>';
+  } else {
+    list.innerHTML = conflicts.map((c) => {
+      state.upgradeDecisions[c.id] = c.default_decision || 'accept_fix';
+      const sevColor = c.severity === 'critical' ? '#b91c1c' : c.severity === 'warning' ? '#b45309' : '#1d4ed8';
+      return `<div style="padding:.8rem;border:1px solid var(--border);border-left:4px solid ${sevColor};border-radius:8px;background:#fff">
+        <div class="zcms-row-between">
+          <strong>${escapeAttr(c.title)}</strong>
+          <span class="zcms-badge zcms-badge-subtle">${escapeAttr(c.severity.toUpperCase())} · ${escapeAttr(c.affected_target)}</span>
+        </div>
+        <p class="zcms-muted" style="margin:.35rem 0;font-size:13px">${escapeAttr(c.plain_explanation)}</p>
+        <div style="font-size:12px;margin:.35rem 0"><strong>Recommended Fix:</strong> ${escapeAttr(c.recommended_fix)}</div>
+        <div class="zcms-btn-group" style="margin-top:.5rem">
+          <label style="display:inline-flex;align-items:center;gap:.35rem;font-size:13px">
+            <input type="radio" name="dec-${escapeAttr(c.id)}" value="accept_fix" data-conflict-id="${escapeAttr(c.id)}" ${c.default_decision === 'accept_fix' ? 'checked' : ''} ${c.auto_fixable ? '' : 'disabled'}>
+            <strong>Accept &amp; Fix (Recommended)</strong>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:.35rem;font-size:13px;margin-left:.75rem">
+            <input type="radio" name="dec-${escapeAttr(c.id)}" value="reject" data-conflict-id="${escapeAttr(c.id)}" ${c.default_decision === 'reject' ? 'checked' : ''}>
+            Reject
+          </label>
+        </div>
+      </div>`;
+    }).join('');
+    list.querySelectorAll('input[data-conflict-id]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        state.upgradeDecisions[inp.dataset.conflictId] = inp.value;
+      });
+    });
+  }
+  if ($('upg-apply-btn')) $('upg-apply-btn').disabled = !report.can_apply_automatically;
 }
 
 function wireEvents() {
@@ -3156,6 +3287,55 @@ function wireEvents() {
       await refreshAll();
     } else {
       showToast(res.error || 'Failed saving template');
+    }
+  });
+
+  $('upg-refresh-btn')?.addEventListener('click', () => loadUpgradeStatus());
+  $('upg-save-settings-btn')?.addEventListener('click', async () => {
+    const channel = $('upg-channel').value;
+    const check_mode = $('upg-check-mode').value;
+    const res = await apiJson('/api/v1/system/upgrades/settings', {
+      method: 'POST',
+      body: JSON.stringify({ channel, check_mode })
+    });
+    showToast(res.status === 'ok' ? 'Upgrade controls saved' : (res.error || 'Failed saving upgrade settings'));
+    await loadUpgradeStatus();
+  });
+  $('upg-check-btn')?.addEventListener('click', async () => {
+    showToast('Checking signed ZeeML release manifest...');
+    const res = await apiJson('/api/v1/system/upgrades/check', { method: 'POST', body: '{}' });
+    if (res.status === 'ok') {
+      showToast(res.upgrade_available ? `Verified update v${res.latest_release?.version} available!` : 'You are running the latest version.');
+      await loadUpgradeStatus();
+    } else {
+      showToast(res.error || 'Could not reach release manifest');
+    }
+  });
+  $('upg-preflight-btn')?.addEventListener('click', async () => {
+    const res = await apiJson('/api/v1/system/upgrades/preflight', { method: 'POST', body: '{}' });
+    if (res.status === 'ok' && res.report) {
+      renderPreflightReport(res.report);
+      showToast('Pre-flight check complete');
+    } else {
+      showToast(res.error || 'Pre-flight check failed');
+    }
+  });
+  $('upg-reject-all-btn')?.addEventListener('click', () => {
+    $('upg-preflight-card')?.classList.add('is-hidden');
+    showToast('Upgrade rejected — zero changes were made.');
+  });
+  $('upg-apply-btn')?.addEventListener('click', async () => {
+    const decisions = state.upgradeDecisions || {};
+    const res = await apiJson('/api/v1/system/upgrades/apply', {
+      method: 'POST',
+      body: JSON.stringify({ decisions })
+    });
+    if (res.status === 'ok' && res.result) {
+      showToast(res.result.message || `Upgrade status: ${res.result.status}`);
+      $('upg-preflight-card')?.classList.add('is-hidden');
+      await loadUpgradeStatus();
+    } else {
+      showToast(res.error || 'Upgrade failed');
     }
   });
 

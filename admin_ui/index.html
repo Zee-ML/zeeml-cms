@@ -68,6 +68,7 @@
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="security">Team, Access &amp; Email</button>
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="integrations">Analytics &amp; Webhooks</button>
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="governance">Branding &amp; Activity</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="upgrades">Upgrades &amp; Versions</button>
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="headless">Developer API</button>
             </div>
           </div>
@@ -1158,6 +1159,95 @@
             <table class="zcms-admin-table">
               <thead><tr><th>Time</th><th>Person</th><th>Role</th><th>Action</th><th>Item</th><th>Details</th></tr></thead>
               <tbody id="zcms-audit-logs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION: UPGRADES & VERSIONS (SETTINGS) -->
+      <section id="tab-upgrades" class="zcms-view zcms-container">
+        <div class="zcms-row-between">
+          <div>
+            <h2 style="margin:0">Upgrades &amp; Version Control</h2>
+            <p class="zcms-muted" style="margin:.25rem 0 0">Check for signed ZeeML CMS releases, inspect any conflicts before upgrading, and roll back safely anytime.</p>
+          </div>
+          <div class="zcms-btn-group">
+            <button type="button" id="upg-check-btn" class="zcms-btn zcms-btn-primary">Check for Updates</button>
+            <button type="button" id="upg-preflight-btn" class="zcms-btn">Run Pre-Flight Check</button>
+          </div>
+        </div>
+
+        <div class="zcms-two-col" style="margin-top:1rem">
+          <div class="zcms-card">
+            <div class="zcms-row-between">
+              <h3 style="margin:0">Active Version</h3>
+              <span id="upg-active-badge" class="zcms-badge zcms-badge-ok">v0.1.0</span>
+            </div>
+            <div id="upg-active-meta" class="zcms-muted" style="margin-top:.6rem;font-size:13px;line-height:1.6">Loading system version...</div>
+          </div>
+
+          <div class="zcms-card">
+            <div class="zcms-row-between">
+              <h3 style="margin:0">Most Recent Available</h3>
+              <span id="upg-latest-badge" class="zcms-badge zcms-badge-subtle">Not Checked</span>
+            </div>
+            <div id="upg-latest-meta" class="zcms-muted" style="margin-top:.6rem;font-size:13px;line-height:1.6">Click <strong>Check for Updates</strong> to verify the latest signed ZeeML release.</div>
+            <ul id="upg-latest-highlights" class="zcms-list" style="margin-top:.65rem"></ul>
+          </div>
+        </div>
+
+        <div class="zcms-card" style="margin-top:1rem">
+          <h3 style="margin-top:0">Upgrade Controls</h3>
+          <div class="zcms-meta-grid">
+            <label>Release Channel
+              <select id="upg-channel">
+                <option value="stable">Stable (Recommended)</option>
+                <option value="beta">Beta (Early Access)</option>
+              </select>
+            </label>
+            <label>Update Check Mode
+              <select id="upg-check-mode">
+                <option value="manual">Manual Check Only</option>
+                <option value="daily">Daily Background Check (Notify Only)</option>
+              </select>
+            </label>
+            <label>Verified Release Feed
+              <input id="upg-manifest-url" type="text" readonly>
+            </label>
+          </div>
+          <div class="zcms-btn-group" style="margin-top:.75rem">
+            <button type="button" id="upg-save-settings-btn" class="zcms-btn">Save Upgrade Controls</button>
+          </div>
+        </div>
+
+        <div id="upg-preflight-card" class="zcms-card is-hidden" style="margin-top:1rem">
+          <div class="zcms-row-between">
+            <div>
+              <h3 style="margin:0">Pre-Flight Conflict Review</h3>
+              <p id="upg-preflight-summary" class="zcms-muted" style="margin:.25rem 0 0;font-size:13px"></p>
+            </div>
+            <span id="upg-preflight-badge" class="zcms-badge zcms-badge-subtle">Dry-Run Complete</span>
+          </div>
+          <div id="upg-container-box" class="is-hidden" style="margin-top:.75rem;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:#f8fafc">
+            <strong>Container / CLI Upgrade Command:</strong>
+            <pre id="upg-container-cmd" class="zcms-code-box" style="margin:.4rem 0 0"></pre>
+          </div>
+          <div id="upg-conflicts-list" style="margin-top:.85rem;display:grid;gap:.65rem"></div>
+          <div class="zcms-btn-group" style="margin-top:1rem">
+            <button type="button" id="upg-apply-btn" class="zcms-btn zcms-btn-primary">Accept &amp; Apply Upgrade</button>
+            <button type="button" id="upg-reject-all-btn" class="zcms-btn zcms-btn-danger">Reject Upgrade</button>
+          </div>
+        </div>
+
+        <div class="zcms-card" style="margin-top:1rem">
+          <div class="zcms-row-between" style="margin-bottom:.65rem">
+            <h3 style="margin:0">Pre-Upgrade Snapshots &amp; One-Click Rollback</h3>
+            <button type="button" id="upg-refresh-btn" class="zcms-btn">Refresh</button>
+          </div>
+          <div style="overflow-x:auto">
+            <table class="zcms-admin-table">
+              <thead><tr><th>Snapshot ID</th><th>Created</th><th>Upgrade Path</th><th>DB Size</th><th>Action</th></tr></thead>
+              <tbody id="upg-snapshots-body"></tbody>
             </table>
           </div>
         </div>

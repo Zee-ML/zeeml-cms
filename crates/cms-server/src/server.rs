@@ -467,6 +467,7 @@ fn is_sensitive_admin_get(path: &str) -> bool {
         || path == "/api/v1/forms/submissions"
         || path == "/api/v1/system/backup"
         || path == "/api/v1/system/diagnostic"
+        || path.starts_with("/api/v1/system/upgrades")
         || (path.starts_with("/api/v1/settings/") && path != "/api/v1/settings/branding")
 }
 
@@ -1417,6 +1418,176 @@ fn handle_api(
             },
             Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid branding JSON: {e}") }).to_string(), true, None),
         },
+        ("GET", "/api/v1/system/upgrades/status") => {
+            let upg_cfg = storage.get_upgrade_settings().unwrap_or_default();
+            let db_schema_ver = storage
+                .get_db_schema_version()
+                .unwrap_or(crate::updater::CURRENT_DB_SCHEMA_VERSION);
+            let snapshots = crate::updater::list_snapshots(&cfg.data_dir);
+            let pubkey = cfg
+                .update_pubkey_hex
+                .as_deref()
+                .unwrap_or(crate::updater::DEFAULT_RELEASE_PUBKEY_HEX);
+            let latest_release = upg_cfg
+                .cached_manifest
+                .as_ref()
+                .and_then(|m| crate::updater::verify_manifest_signature(m, pubkey).ok())
+                .and_then(|p| p.channels.get(&upg_cfg.channel).cloned());
+            let upgrade_available = latest_release
+                .as_ref()
+                .map(|r| crate::updater::is_newer_version(crate::updater::CURRENT_CMS_VERSION, &r.version))
+                .unwrap_or(false);
+            let payload = json!({
+                "status": "ok",
+                "active_version": crate::updater::CURRENT_CMS_VERSION,
+                "db_schema_version": db_schema_ver,
+                "runtime_mode": crate::updater::detect_runtime_mode(),
+                "platform_key": crate::updater::current_platform_key(),
+                "manifest_url": cfg.update_manifest_url,
+                "channel": upg_cfg.channel,
+                "check_mode": upg_cfg.check_mode,
+                "last_checked_epoch": upg_cfg.last_checked_epoch,
+                "upgrade_available": upgrade_available,
+                "latest_release": latest_release,
+                "snapshots": snapshots
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/system/upgrades/settings") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let mut upg_cfg = storage.get_upgrade_settings().unwrap_or_default();
+            if let Some(ch) = v.get("channel").and_then(|s| s.as_str()) {
+                if matches!(ch, "stable" | "beta") {
+                    upg_cfg.channel = ch.to_string();
+                } else {
+                    return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Channel must be 'stable' or 'beta'"}"#, true, None);
+                }
+            }
+            if let Some(cm) = v.get("check_mode").and_then(|s| s.as_str()) {
+                if matches!(cm, "manual" | "daily") {
+                    upg_cfg.check_mode = cm.to_string();
+                } else {
+                    return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Check mode must be 'manual' or 'daily'"}"#, true, None);
+                }
+            }
+            match storage.set_upgrade_settings(&upg_cfg) {
+                Ok(_) => {
+                    log_audit(&storage, identity, "upgrades.settings", "system", &format!("channel={}, check_mode={}", upg_cfg.channel, upg_cfg.check_mode));
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "channel": upg_cfg.channel, "check_mode": upg_cfg.check_mode }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/system/upgrades/check") => {
+            let mut upg_cfg = storage.get_upgrade_settings().unwrap_or_default();
+            let pubkey = cfg
+                .update_pubkey_hex
+                .as_deref()
+                .unwrap_or(crate::updater::DEFAULT_RELEASE_PUBKEY_HEX);
+            match crate::updater::fetch_and_verify_manifest(&cfg.update_manifest_url, pubkey, cfg.is_prod) {
+                Ok((signed, payload)) => {
+                    upg_cfg.last_checked_epoch = Some(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    );
+                    upg_cfg.cached_manifest = Some(signed);
+                    let _ = storage.set_upgrade_settings(&upg_cfg);
+                    let latest_release = payload.channels.get(&upg_cfg.channel).cloned();
+                    let upgrade_available = latest_release
+                        .as_ref()
+                        .map(|r| crate::updater::is_newer_version(crate::updater::CURRENT_CMS_VERSION, &r.version))
+                        .unwrap_or(false);
+                    log_audit(&storage, identity, "upgrades.check", &upg_cfg.channel, if upgrade_available { "update_available" } else { "up_to_date" });
+                    write_text(
+                        stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        &json!({
+                            "status": "ok",
+                            "signature_verified": true,
+                            "active_version": crate::updater::CURRENT_CMS_VERSION,
+                            "upgrade_available": upgrade_available,
+                            "latest_release": latest_release
+                        })
+                        .to_string(),
+                        true,
+                        None,
+                    )
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/system/upgrades/preflight") => {
+            let upg_cfg = storage.get_upgrade_settings().unwrap_or_default();
+            let pubkey = cfg
+                .update_pubkey_hex
+                .as_deref()
+                .unwrap_or(crate::updater::DEFAULT_RELEASE_PUBKEY_HEX);
+            let Some(ref signed) = upg_cfg.cached_manifest else {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"No verified release manifest cached yet. Click Check for Updates first."}"#, true, None);
+            };
+            let payload = match crate::updater::verify_manifest_signature(signed, pubkey) {
+                Ok(p) => p,
+                Err(e) => return write_text(stream, 403, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            };
+            let Some(rel) = payload.channels.get(&upg_cfg.channel) else {
+                return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Selected channel not present in release manifest"}"#, true, None);
+            };
+            let report = crate::updater::run_preflight_check(&storage, rel, &upg_cfg.channel);
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "report": report }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/system/upgrades/apply") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let mut decisions: HashMap<String, String> = HashMap::new();
+            if let Some(obj) = v.get("decisions").and_then(|d| d.as_object()) {
+                for (k, val) in obj {
+                    if let Some(s) = val.as_str() {
+                        decisions.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let upg_cfg = storage.get_upgrade_settings().unwrap_or_default();
+            let pubkey = cfg
+                .update_pubkey_hex
+                .as_deref()
+                .unwrap_or(crate::updater::DEFAULT_RELEASE_PUBKEY_HEX);
+            let Some(ref signed) = upg_cfg.cached_manifest else {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"No verified release manifest cached. Click Check for Updates first."}"#, true, None);
+            };
+            let payload = match crate::updater::verify_manifest_signature(signed, pubkey) {
+                Ok(p) => p,
+                Err(e) => return write_text(stream, 403, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            };
+            let Some(rel) = payload.channels.get(&upg_cfg.channel) else {
+                return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Selected channel not present in release manifest"}"#, true, None);
+            };
+            let actor = match identity {
+                AuthIdentity::AdminSession(u) => u.email.clone(),
+                AuthIdentity::EnvMasterToken => "env_master_token".to_string(),
+                _ => "admin".to_string(),
+            };
+            match crate::updater::apply_upgrade(&cfg.data_dir, &storage, rel, &upg_cfg.channel, &decisions, &actor, cfg.is_prod, true) {
+                Ok(res) => {
+                    log_audit(&storage, identity, "upgrades.apply", &rel.version, &res.status);
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "result": res }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/system/upgrades/rollback") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let snap_id = v.get("snapshot_id").and_then(|s| s.as_str()).unwrap_or("").trim();
+            match crate::updater::rollback_to_snapshot(&cfg.data_dir, &storage, snap_id) {
+                Ok(meta) => {
+                    log_audit(&storage, identity, "upgrades.rollback", &meta.id, &format!("Restored v{}", meta.from_version));
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "restored": meta, "message": "Pre-upgrade database snapshot restored. Restart ZeeML CMS to complete rollback." }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
         ("GET", "/api/v1/system/diagnostic") => {
             let smtp = storage.get_smtp_config().unwrap_or_default();
             let payload = json!({

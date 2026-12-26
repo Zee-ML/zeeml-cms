@@ -6,6 +6,7 @@ mod media;
 mod server;
 mod smtp;
 mod storage;
+mod updater;
 mod webhooks;
 
 use config::CmsConfig;
@@ -97,8 +98,57 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "keygen-release" => match updater::generate_release_keypair() {
+            Ok((priv_hex, pub_hex)) => {
+                println!("=== ZeeML CMS Ed25519 Release Keypair ===");
+                println!("PUBLIC_KEY_HEX  (compile into DEFAULT_RELEASE_PUBKEY_HEX): {pub_hex}");
+                println!("PRIVATE_KEY_HEX (store offline / CI secret ONLY):          {priv_hex}");
+            }
+            Err(e) => {
+                eprintln!("[zeeml-cms] Keygen failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        "sign-manifest" => {
+            let input_path = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let priv_hex = args
+                .get(2)
+                .cloned()
+                .or_else(|| std::env::var("ZEEML_RELEASE_PRIVKEY").ok())
+                .unwrap_or_default();
+            if input_path.is_empty() || priv_hex.trim().is_empty() {
+                eprintln!("Usage: zeeml-cms sign-manifest <payload.json> [privkey_hex | env:ZEEML_RELEASE_PRIVKEY]");
+                std::process::exit(2);
+            }
+            let raw = match std::fs::read_to_string(input_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[zeeml-cms] Failed reading {input_path}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let payload: updater::ReleaseManifestPayload = match serde_json::from_str(&raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[zeeml-cms] Invalid ReleaseManifestPayload JSON: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match updater::sign_manifest_payload(&payload, &priv_hex) {
+                Ok(signed) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&signed).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[zeeml-cms] Signing failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         other => {
-            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check]");
+            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|keygen-release|sign-manifest]");
             std::process::exit(2);
         }
     }
