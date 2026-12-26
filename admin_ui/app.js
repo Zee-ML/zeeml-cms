@@ -1843,10 +1843,15 @@ const TAB_TO_SECTION = {
 function navigateTo(tabId) {
   const meta = TAB_TO_SECTION[tabId] || TAB_TO_SECTION.home;
   document.querySelectorAll('.zcms-nav-item').forEach((n) => {
-    n.classList.toggle('is-active', n.dataset.section === meta.section);
+    const isMatch = n.dataset.section === meta.section;
+    n.classList.toggle('is-active', isMatch && !n.closest('.zcms-nav-group'));
   });
-  document.querySelectorAll('.zcms-subnav-bar').forEach((bar) => {
-    bar.classList.toggle('is-hidden', bar.id !== `zcms-subnav-${meta.section}`);
+  document.querySelectorAll('.zcms-nav-group').forEach((grp) => {
+    const isMatch = grp.dataset.group === meta.section;
+    if (isMatch) {
+      grp.classList.add('is-open');
+      grp.querySelector('.zcms-nav-item')?.setAttribute('aria-expanded', 'true');
+    }
   });
   document.querySelectorAll('.zcms-tab').forEach((t) => {
     t.classList.toggle('is-active', t.dataset.tab === tabId);
@@ -1860,7 +1865,23 @@ function navigateTo(tabId) {
 
 function wireEvents() {
   document.querySelectorAll('.zcms-nav-item').forEach((item) => {
-    item.addEventListener('click', () => navigateTo(item.dataset.defaultTab || 'home'));
+    item.addEventListener('click', () => {
+      const grp = item.closest('.zcms-nav-group');
+      if (grp) {
+        const wasOpen = grp.classList.contains('is-open');
+        const hasActiveChild = Boolean(grp.querySelector('.zcms-tab.is-active'));
+        if (wasOpen && hasActiveChild) {
+          grp.classList.remove('is-open');
+          item.setAttribute('aria-expanded', 'false');
+          return;
+        }
+        grp.classList.add('is-open');
+        item.setAttribute('aria-expanded', 'true');
+        navigateTo(item.dataset.defaultTab || 'home');
+      } else {
+        navigateTo(item.dataset.defaultTab || 'home');
+      }
+    });
   });
   document.querySelectorAll('.zcms-tab').forEach((tab) => {
     tab.addEventListener('click', () => navigateTo(tab.dataset.tab));

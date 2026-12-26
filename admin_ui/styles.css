@@ -47,19 +47,24 @@ body {
 }
 .zcms-nav-list {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.2rem;
+}
+.zcms-nav-group {
+  display: grid;
+  gap: 0.12rem;
 }
 .zcms-nav-item {
   display: flex;
   align-items: center;
-  gap: 0.6rem;
+  justify-content: space-between;
+  gap: 0.5rem;
   width: 100%;
   text-align: left;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
-  padding: 0.55rem 0.7rem;
-  border-radius: 8px;
+  color: var(--text);
+  padding: 0.5rem 0.65rem;
+  border-radius: 7px;
   cursor: pointer;
   font-weight: 600;
   font-size: 13.5px;
@@ -67,12 +72,53 @@ body {
 }
 .zcms-nav-item:hover {
   background: #f8fafc;
-  color: var(--text);
 }
 .zcms-nav-item.is-active {
   background: #eff6ff;
   border-color: #bfdbfe;
   color: var(--accent);
+}
+.zcms-nav-chevron {
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.zcms-nav-group.is-open > .zcms-nav-item .zcms-nav-chevron {
+  transform: rotate(90deg);
+}
+.zcms-nav-sublist {
+  display: none;
+  margin-left: 0.85rem;
+  padding-left: 0.65rem;
+  border-left: 1px solid var(--border);
+  gap: 0.12rem;
+  margin-bottom: 0.25rem;
+}
+.zcms-nav-group.is-open > .zcms-nav-sublist {
+  display: grid;
+}
+.zcms-nav-subitem {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  padding: 0.38rem 0.6rem;
+  border-radius: 6px;
+  cursor: pointer;
+  font-weight: 500;
+  font-size: 12.5px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.zcms-nav-subitem:hover {
+  background: #f8fafc;
+  color: var(--text);
+}
+.zcms-nav-subitem.is-active {
+  background: #eff6ff;
+  color: var(--accent);
+  font-weight: 600;
 }
 .zcms-nav-footer {
   border-top: 1px solid var(--border);
@@ -240,7 +286,7 @@ body {
 #tab-editor.is-active {
   display: grid;
   grid-template-columns: 190px minmax(0, 1.15fr) minmax(0, 0.95fr);
-  height: calc(100vh - 96px);
+  height: calc(100vh - 52px);
 }
 .zcms-sidebar, .zcms-editor-pane, .zcms-preview-pane {
   padding: 1rem;

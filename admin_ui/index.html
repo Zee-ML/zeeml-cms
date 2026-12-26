@@ -19,12 +19,58 @@
           <strong id="zcms-brand-title">ZeeML CMS</strong>
         </div>
         <nav class="zcms-nav-list" role="navigation" aria-label="Primary Sections">
-          <button type="button" class="zcms-nav-item is-active" data-section="home" data-default-tab="home">Home</button>
-          <button type="button" class="zcms-nav-item" data-section="pages" data-default-tab="content">Pages &amp; Content</button>
-          <button type="button" class="zcms-nav-item" data-section="media" data-default-tab="media">Media</button>
-          <button type="button" class="zcms-nav-item" data-section="design" data-default-tab="templates">Design</button>
-          <button type="button" class="zcms-nav-item" data-section="seo" data-default-tab="site-health">SEO &amp; Search</button>
-          <button type="button" class="zcms-nav-item" data-section="settings" data-default-tab="security">Settings</button>
+          <button type="button" class="zcms-nav-item is-active" data-section="home" data-default-tab="home">
+            <span>Home</span>
+          </button>
+
+          <div class="zcms-nav-group" data-group="pages">
+            <button type="button" class="zcms-nav-item" data-section="pages" data-default-tab="content" aria-expanded="false">
+              <span>Pages &amp; Content</span><span class="zcms-nav-chevron">▸</span>
+            </button>
+            <div class="zcms-nav-sublist">
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="content">All Pages</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="editor">Page Editor</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="schemas">Custom Data Types</button>
+            </div>
+          </div>
+
+          <button type="button" class="zcms-nav-item" data-section="media" data-default-tab="media">
+            <span>Media</span>
+          </button>
+
+          <div class="zcms-nav-group" data-group="design">
+            <button type="button" class="zcms-nav-item" data-section="design" data-default-tab="templates" aria-expanded="false">
+              <span>Design</span><span class="zcms-nav-chevron">▸</span>
+            </button>
+            <div class="zcms-nav-sublist">
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="templates">Templates</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="theme">Colors &amp; Fonts</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="layout">Header &amp; Footer</button>
+            </div>
+          </div>
+
+          <div class="zcms-nav-group" data-group="seo">
+            <button type="button" class="zcms-nav-item" data-section="seo" data-default-tab="site-health" aria-expanded="false">
+              <span>SEO &amp; Search</span><span class="zcms-nav-chevron">▸</span>
+            </button>
+            <div class="zcms-nav-sublist">
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="site-health">Site Health</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="crawler-pulse">Search &amp; AI Visitors</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="redirects">URL Redirects</button>
+            </div>
+          </div>
+
+          <div class="zcms-nav-group" data-group="settings">
+            <button type="button" class="zcms-nav-item" data-section="settings" data-default-tab="security" aria-expanded="false">
+              <span>Settings</span><span class="zcms-nav-chevron">▸</span>
+            </button>
+            <div class="zcms-nav-sublist">
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="security">Team, Access &amp; Email</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="integrations">Analytics &amp; Webhooks</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="governance">Branding &amp; Activity</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="headless">Developer API</button>
+            </div>
+          </div>
         </nav>
       </div>
 
@@ -54,29 +100,6 @@
           <button type="button" id="zcms-signout-btn" class="zcms-btn zcms-btn-ghost is-hidden">Sign Out</button>
         </div>
       </header>
-
-      <!-- CONTEXTUAL SUB-TAB BARS (ONLY ONE VISIBLE PER MULTI-TAB SECTION) -->
-      <nav id="zcms-subnav-pages" class="zcms-subnav-bar is-hidden" role="tablist" aria-label="Pages &amp; Content">
-        <button type="button" class="zcms-tab" data-tab="content">All Pages</button>
-        <button type="button" class="zcms-tab" data-tab="editor">Page Editor</button>
-        <button type="button" class="zcms-tab" data-tab="schemas">Custom Data Types</button>
-      </nav>
-      <nav id="zcms-subnav-design" class="zcms-subnav-bar is-hidden" role="tablist" aria-label="Design">
-        <button type="button" class="zcms-tab" data-tab="templates">Templates</button>
-        <button type="button" class="zcms-tab" data-tab="theme">Colors &amp; Fonts</button>
-        <button type="button" class="zcms-tab" data-tab="layout">Header &amp; Footer</button>
-      </nav>
-      <nav id="zcms-subnav-seo" class="zcms-subnav-bar is-hidden" role="tablist" aria-label="SEO &amp; Search">
-        <button type="button" class="zcms-tab" data-tab="site-health">Site Health</button>
-        <button type="button" class="zcms-tab" data-tab="crawler-pulse">Search &amp; AI Visitors</button>
-        <button type="button" class="zcms-tab" data-tab="redirects">URL Redirects</button>
-      </nav>
-      <nav id="zcms-subnav-settings" class="zcms-subnav-bar is-hidden" role="tablist" aria-label="Settings">
-        <button type="button" class="zcms-tab" data-tab="security">Team, Access &amp; Email</button>
-        <button type="button" class="zcms-tab" data-tab="integrations">Analytics, Forms &amp; Webhooks</button>
-        <button type="button" class="zcms-tab" data-tab="governance">Branding, Sync &amp; Activity</button>
-        <button type="button" class="zcms-tab" data-tab="headless">Developer API</button>
-      </nav>
 
       <!-- FULL-SCREEN LOGIN / FIRST-RUN SETUP OVERLAY -->
       <div id="zcms-auth-overlay" class="zcms-auth-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="zcms-auth-title">
