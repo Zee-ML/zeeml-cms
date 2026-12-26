@@ -222,6 +222,10 @@ pub struct ContentEntry {
     #[serde(default)]
     pub unpublish_at: Option<String>,
     #[serde(default)]
+    pub review_stage: Option<String>,
+    #[serde(default)]
+    pub review_note: Option<String>,
+    #[serde(default)]
     pub custom_fields: std::collections::BTreeMap<String, serde_json::Value>,
     pub blocks: Vec<Block>,
     pub published_at: String,

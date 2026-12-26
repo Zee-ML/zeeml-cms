@@ -452,6 +452,8 @@ mod tests {
             translation_group: None,
             publish_at: None,
             unpublish_at: None,
+            review_stage: None,
+            review_note: None,
             custom_fields: fields,
             blocks: vec![Block::Hero {
                 heading: "Product".to_string(),

@@ -62,6 +62,9 @@ const state = {
   compFieldsDraft: [{ name: 'headline', label: 'Headline', field_type: 'text', required: true }],
   publicPolicy: { entries_read: true, media_read: true, theme_layout_read: true, schemas_read: true, seo_read: true, forms_submit: true },
   smtpConfig: { host: '', port: 587, username: '', password: '', from_email: '', from_name: 'ZeeML CMS', use_tls: true },
+  auditLogs: [],
+  transferTokens: [],
+  branding: { app_title: 'ZeeML CMS', menu_logo_url: null, auth_logo_url: null },
   schemaFieldsDraft: [{ name: 'sku', label: 'SKU', field_type: 'uid', required: true, unique: true, private: false, enum_options: [], relation_collection: '', relation_many: false, component_id: '', allowed_components: [], condition: null }],
   cmSelected: new Set(),
   cmPage: 1,
@@ -436,6 +439,11 @@ function selectEntry(slug) {
   if ($('f-tgroup')) $('f-tgroup').value = state.activeEntry.translation_group || '';
   if ($('f-publish-at')) $('f-publish-at').value = (state.activeEntry.publish_at || '').slice(0, 16);
   if ($('f-unpublish-at')) $('f-unpublish-at').value = (state.activeEntry.unpublish_at || '').slice(0, 16);
+  if ($('wf-stage-badge')) {
+    const stg = state.activeEntry.review_stage || (state.activeEntry.status === 'published' ? 'published' : 'draft');
+    $('wf-stage-badge').textContent = stg;
+  }
+  if ($('wf-note')) $('wf-note').value = state.activeEntry.review_note || '';
   $('f-og-picker').innerHTML = mediaOptionsHtml();
   $('zcms-editor-heading').textContent = `Editing ${state.activeEntry.slug}`;
   if ($('zcms-open-current')) $('zcms-open-current').href = state.activeEntry.slug;
@@ -834,6 +842,59 @@ function renderP3Settings() {
   if ($('smtp-from-email')) $('smtp-from-email').value = s.from_email || '';
   if ($('smtp-from-name')) $('smtp-from-name').value = s.from_name || 'ZeeML CMS';
   if ($('smtp-tls')) $('smtp-tls').checked = s.use_tls !== false;
+}
+
+function applyBranding() {
+  const b = state.branding || { app_title: 'ZeeML CMS' };
+  const title = b.app_title || 'ZeeML CMS';
+  if ($('zcms-brand-title')) $('zcms-brand-title').textContent = title;
+  if ($('zcms-auth-app-title')) $('zcms-auth-app-title').textContent = title;
+  const ml = $('zcms-brand-logo');
+  if (ml) {
+    if (b.menu_logo_url) { ml.src = b.menu_logo_url; ml.classList.remove('is-hidden'); }
+    else { ml.classList.add('is-hidden'); }
+  }
+  const al = $('zcms-auth-logo');
+  if (al) {
+    if (b.auth_logo_url) { al.src = b.auth_logo_url; al.classList.remove('is-hidden'); }
+    else { al.classList.add('is-hidden'); }
+  }
+  if ($('wl-title')) $('wl-title').value = title;
+  if ($('wl-menu-logo')) $('wl-menu-logo').value = b.menu_logo_url || '';
+  if ($('wl-auth-logo')) $('wl-auth-logo').value = b.auth_logo_url || '';
+}
+
+function renderGovernance() {
+  applyBranding();
+  const trs = state.transferTokens || [];
+  if ($('zcms-tr-list')) {
+    $('zcms-tr-list').innerHTML = trs.map((t) => `<li class="zcms-row-between" style="cursor:default">
+      <div>
+        <strong>${escapeAttr(t.name)}</strong> <span class="zcms-badge zcms-badge-subtle">${escapeAttr(t.scope)}</span>
+        <div class="zcms-muted" style="font-size:12px"><code>${escapeAttr(t.token_prefix)}…</code> · Last used: ${escapeAttr(formatEpoch(t.last_used_at_epoch_sec))}</div>
+      </div>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-del-tr="${escapeAttr(t.id)}">Revoke</button>
+    </li>`).join('') || '<li class="zcms-muted">No transfer tokens created yet.</li>';
+    $('zcms-tr-list').querySelectorAll('button[data-del-tr]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await apiJson(`/api/v1/transfer-tokens?id=${encodeURIComponent(b.dataset.delTr)}`, { method: 'DELETE' });
+        showToast('Transfer token revoked');
+        await refreshAll();
+      });
+    });
+  }
+  const q = ($('al-search')?.value || '').trim().toLowerCase();
+  const logs = (state.auditLogs || []).filter((l) => !q || `${l.actor} ${l.action} ${l.target} ${l.details}`.toLowerCase().includes(q));
+  if ($('zcms-audit-logs-body')) {
+    $('zcms-audit-logs-body').innerHTML = logs.slice(0, 80).map((l) => `<tr>
+      <td class="zcms-muted" style="font-size:12px">${escapeAttr(formatEpoch(l.created_at_epoch_sec))}</td>
+      <td><strong>${escapeAttr(l.actor)}</strong></td>
+      <td><code>${escapeAttr(l.role)}</code></td>
+      <td><span class="zcms-badge zcms-badge-subtle">${escapeAttr(l.action)}</span></td>
+      <td><code>${escapeAttr(l.target)}</code></td>
+      <td class="zcms-muted" style="font-size:12px">${escapeAttr(l.details)}</td>
+    </tr>`).join('') || '<tr><td colspan="6" class="zcms-muted">No audit events recorded yet.</td></tr>';
+  }
 }
 
 function renderContentTable() {
@@ -1666,7 +1727,14 @@ function renderCrawlerPulse() {
 }
 
 async function refreshAll(selectSlug = null) {
-  const authRes = await apiJson('/api/v1/auth/status');
+  const [authRes, brandRes] = await Promise.all([
+    apiJson('/api/v1/auth/status'),
+    apiJson('/api/v1/settings/branding')
+  ]);
+  if (brandRes.branding) {
+    state.branding = brandRes.branding;
+    applyBranding();
+  }
   state.authStatus = authRes.status === 'ok' ? authRes : state.authStatus;
   if (state.authStatus.has_admin && !state.authStatus.authenticated) {
     renderSecurity();
@@ -1675,7 +1743,7 @@ async function refreshAll(selectSlug = null) {
   }
   hideAuthOverlay();
 
-  const [health, entriesRes, themeRes, layoutRes, tplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
+  const [health, entriesRes, themeRes, layoutRes, tplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, trTokRes, auditRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
     apiJson('/api/v1/health'),
     apiJson('/api/v1/entries'),
     apiJson('/api/v1/theme'),
@@ -1687,6 +1755,8 @@ async function refreshAll(selectSlug = null) {
     apiJson('/api/v1/webhooks'),
     apiJson('/api/v1/webhooks/deliveries'),
     apiJson('/api/v1/tokens'),
+    apiJson('/api/v1/transfer-tokens'),
+    apiJson('/api/v1/audit-logs?limit=100'),
     apiJson('/api/v1/users'),
     apiJson('/api/v1/schemas'),
     apiJson('/api/v1/components'),
@@ -1723,6 +1793,8 @@ async function refreshAll(selectSlug = null) {
   state.webhooks = whRes.webhooks || [];
   state.webhookDeliveries = dlvRes.deliveries || [];
   state.tokens = tokRes.tokens || [];
+  state.transferTokens = trTokRes.tokens || [];
+  state.auditLogs = auditRes.logs || [];
   state.users = usersRes.users || [];
   state.schemas = schemasRes.schemas || [];
   state.components = compsRes.components || [];
@@ -1735,6 +1807,7 @@ async function refreshAll(selectSlug = null) {
   renderContentTable();
   renderSecurity();
   renderP3Settings();
+  renderGovernance();
   renderSchemas();
   renderLayoutForm();
   renderTemplates();
@@ -2131,6 +2204,77 @@ function wireEvents() {
     } else {
       showToast(res.error || 'SMTP test failed');
     }
+  });
+
+  // P4 Review Workflow transitions
+  document.querySelectorAll('#zcms-workflow-bar button[data-wf-stage]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.activeEntry) return;
+      const stage = btn.dataset.wfStage;
+      const note = $('wf-note')?.value.trim() || '';
+      const res = await apiJson('/api/v1/entries/workflow', {
+        method: 'POST',
+        body: JSON.stringify({ slug: state.activeEntry.slug, stage, note })
+      });
+      if (res.status === 'ok') {
+        showToast(`Workflow stage updated to "${stage}"`);
+        await refreshAll(state.activeEntry.slug);
+      } else {
+        showToast(res.error || 'Workflow transition failed');
+      }
+    });
+  });
+
+  // P4 Governance: Transfer Tokens, White-Label, Audit Logs & Diagnostic Snapshot
+  $('tr-create-btn')?.addEventListener('click', async () => {
+    const ttlVal = Number($('tr-ttl').value);
+    const res = await apiJson('/api/v1/transfer-tokens', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('tr-name').value.trim(),
+        description: $('tr-desc').value.trim(),
+        scope: $('tr-scope').value,
+        ttl_days: ttlVal > 0 ? ttlVal : null
+      })
+    });
+    if (res.status === 'ok' && res.plain_token) {
+      $('tr-name').value = '';
+      $('tr-desc').value = '';
+      $('zcms-new-tr-value').textContent = res.plain_token;
+      $('zcms-new-tr-banner').classList.remove('is-hidden');
+      showToast('Transfer token generated — copy it now');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed generating transfer token');
+    }
+  });
+  $('zcms-copy-new-tr')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText($('zcms-new-tr-value')?.textContent || '');
+    showToast('Copied transfer token');
+  });
+  $('wl-save-btn')?.addEventListener('click', async () => {
+    const branding = {
+      app_title: $('wl-title').value.trim() || 'ZeeML CMS',
+      menu_logo_url: $('wl-menu-logo').value.trim() || null,
+      auth_logo_url: $('wl-auth-logo').value.trim() || null
+    };
+    const res = await apiJson('/api/v1/settings/branding', { method: 'POST', body: JSON.stringify(branding) });
+    if (res.status === 'ok') {
+      state.branding = res.branding;
+      applyBranding();
+      showToast('White-label branding saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Branding validation failed');
+    }
+  });
+  $('al-search')?.addEventListener('input', renderGovernance);
+  $('al-refresh-btn')?.addEventListener('click', () => refreshAll());
+  $('zcms-diag-btn')?.addEventListener('click', async () => {
+    const data = await apiJson('/api/v1/system/diagnostic');
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadJsonFile(`zeeml-cms-diagnostic-${dateStr}.json`, data);
+    showToast('Downloaded diagnostic snapshot');
   });
 
   $('zcms-entry-search')?.addEventListener('input', renderEntryList);
@@ -2552,6 +2696,77 @@ function wireEvents() {
     } else {
       showToast(res.error || 'SMTP test failed');
     }
+  });
+
+  // P4 Review Workflow transitions
+  document.querySelectorAll('#zcms-workflow-bar button[data-wf-stage]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.activeEntry) return;
+      const stage = btn.dataset.wfStage;
+      const note = $('wf-note')?.value.trim() || '';
+      const res = await apiJson('/api/v1/entries/workflow', {
+        method: 'POST',
+        body: JSON.stringify({ slug: state.activeEntry.slug, stage, note })
+      });
+      if (res.status === 'ok') {
+        showToast(`Workflow stage updated to "${stage}"`);
+        await refreshAll(state.activeEntry.slug);
+      } else {
+        showToast(res.error || 'Workflow transition failed');
+      }
+    });
+  });
+
+  // P4 Governance: Transfer Tokens, White-Label, Audit Logs & Diagnostic Snapshot
+  $('tr-create-btn')?.addEventListener('click', async () => {
+    const ttlVal = Number($('tr-ttl').value);
+    const res = await apiJson('/api/v1/transfer-tokens', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('tr-name').value.trim(),
+        description: $('tr-desc').value.trim(),
+        scope: $('tr-scope').value,
+        ttl_days: ttlVal > 0 ? ttlVal : null
+      })
+    });
+    if (res.status === 'ok' && res.plain_token) {
+      $('tr-name').value = '';
+      $('tr-desc').value = '';
+      $('zcms-new-tr-value').textContent = res.plain_token;
+      $('zcms-new-tr-banner').classList.remove('is-hidden');
+      showToast('Transfer token generated — copy it now');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Failed generating transfer token');
+    }
+  });
+  $('zcms-copy-new-tr')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText($('zcms-new-tr-value')?.textContent || '');
+    showToast('Copied transfer token');
+  });
+  $('wl-save-btn')?.addEventListener('click', async () => {
+    const branding = {
+      app_title: $('wl-title').value.trim() || 'ZeeML CMS',
+      menu_logo_url: $('wl-menu-logo').value.trim() || null,
+      auth_logo_url: $('wl-auth-logo').value.trim() || null
+    };
+    const res = await apiJson('/api/v1/settings/branding', { method: 'POST', body: JSON.stringify(branding) });
+    if (res.status === 'ok') {
+      state.branding = res.branding;
+      applyBranding();
+      showToast('White-label branding saved');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Branding validation failed');
+    }
+  });
+  $('al-search')?.addEventListener('input', renderGovernance);
+  $('al-refresh-btn')?.addEventListener('click', () => refreshAll());
+  $('zcms-diag-btn')?.addEventListener('click', async () => {
+    const data = await apiJson('/api/v1/system/diagnostic');
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadJsonFile(`zeeml-cms-diagnostic-${dateStr}.json`, data);
+    showToast('Downloaded diagnostic snapshot');
   });
 
   $('r-add-btn').addEventListener('click', async () => {

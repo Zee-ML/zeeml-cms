@@ -4,8 +4,8 @@ use crate::guardrails::{constant_time_eq, is_same_origin_csrf_safe};
 use crate::media::decode_base64;
 use crate::smtp::send_smtp_email;
 use crate::storage::{
-    AdminUserPublic, ApiToken, CmsStorage, PublicApiPolicy, RedirectRule, SmtpConfig,
-    WebhookSubscription,
+    AdminBranding, AdminUserPublic, ApiToken, CmsStorage, PublicApiPolicy, RedirectRule,
+    SmtpConfig, TransferToken, WebhookSubscription,
 };
 use crate::webhooks::{deliver_webhook_now, dispatch_webhooks_async, download_remote_image};
 use serde_json::{json, Value};
@@ -246,7 +246,19 @@ enum AuthIdentity {
     AdminSession(AdminUserPublic),
     EnvMasterToken,
     ScopedToken(ApiToken),
+    TransferToken(TransferToken),
     Anonymous,
+}
+
+fn log_audit(storage: &CmsStorage, identity: &AuthIdentity, action: &str, target: &str, details: &str) {
+    let (actor, role) = match identity {
+        AuthIdentity::AdminSession(u) => (u.email.clone(), u.role.clone()),
+        AuthIdentity::EnvMasterToken => ("env_master_token".to_string(), "super_admin".to_string()),
+        AuthIdentity::ScopedToken(t) => (format!("api_token:{}", t.name), t.scope.clone()),
+        AuthIdentity::TransferToken(t) => (format!("transfer_token:{}", t.name), t.scope.clone()),
+        AuthIdentity::Anonymous => ("dev_open".to_string(), "system".to_string()),
+    };
+    let _ = storage.record_audit_log(&actor, &role, action, target, details);
 }
 
 fn extract_cookie(cookie_hdr: Option<&str>, name: &str) -> Option<String> {
@@ -282,6 +294,9 @@ fn resolve_identity(
         if let Ok(Some(api_tok)) = storage.verify_api_token(token) {
             return AuthIdentity::ScopedToken(api_tok);
         }
+        if let Ok(Some(tr_tok)) = storage.verify_transfer_token(token) {
+            return AuthIdentity::TransferToken(tr_tok);
+        }
     }
     if let Some(raw_cookie) = extract_cookie(cookie_header, SESSION_COOKIE_NAME) {
         if let Ok(Some(sess)) = storage.validate_session(&raw_cookie) {
@@ -300,6 +315,7 @@ fn resolve_identity(
 fn required_permission(method: &str, path: &str) -> &'static str {
     let is_write = matches!(method, "POST" | "PUT" | "DELETE");
     if path.starts_with("/api/v1/tokens")
+        || path.starts_with("/api/v1/transfer")
         || path.starts_with("/api/v1/users")
         || path.starts_with("/api/v1/settings/")
         || path.starts_with("/api/v1/system/")
@@ -338,21 +354,31 @@ fn role_allows(role: &str, method: &str, path: &str) -> bool {
         "editor" => {
             !path.starts_with("/api/v1/users")
                 && !path.starts_with("/api/v1/tokens")
+                && !path.starts_with("/api/v1/transfer")
                 && !path.starts_with("/api/v1/settings/")
                 && !path.starts_with("/api/v1/system/")
         }
         "author" => {
-            if path == "/api/v1/auth/me/password" || path == "/api/v1/preview" {
+            if path == "/api/v1/auth/me/password"
+                || path == "/api/v1/preview"
+                || path == "/api/v1/settings/branding"
+            {
                 return true;
             }
             if !is_write {
                 return !path.starts_with("/api/v1/users")
                     && !path.starts_with("/api/v1/tokens")
+                    && !path.starts_with("/api/v1/transfer")
+                    && !path.starts_with("/api/v1/audit-logs")
                     && !path.starts_with("/api/v1/system/")
                     && !path.starts_with("/api/v1/webhooks");
             }
-            // Authors can create/edit entries (draft-only enforced in POST /api/v1/entries) and upload/update media
-            method == "POST" && (path == "/api/v1/entries" || path == "/api/v1/media" || path == "/api/v1/media/update")
+            // Authors can create/edit drafts, submit for review, and upload/update media
+            method == "POST"
+                && (path == "/api/v1/entries"
+                    || path == "/api/v1/entries/workflow"
+                    || path == "/api/v1/media"
+                    || path == "/api/v1/media/update")
         }
         _ => false,
     }
@@ -371,12 +397,16 @@ fn token_allows(tok: &ApiToken, method: &str, path: &str) -> bool {
 
 fn is_sensitive_admin_get(path: &str) -> bool {
     path == "/api/v1/tokens"
+        || path == "/api/v1/transfer-tokens"
+        || path == "/api/v1/transfer/pull"
+        || path == "/api/v1/audit-logs"
         || path == "/api/v1/users"
         || path == "/api/v1/webhooks"
         || path == "/api/v1/webhooks/deliveries"
         || path == "/api/v1/forms/submissions"
         || path == "/api/v1/system/backup"
-        || path.starts_with("/api/v1/settings/")
+        || path == "/api/v1/system/diagnostic"
+        || (path.starts_with("/api/v1/settings/") && path != "/api/v1/settings/branding")
 }
 
 fn public_policy_allows_anonymous(policy: &PublicApiPolicy, method: &str, path: &str) -> bool {
@@ -624,6 +654,22 @@ pub(crate) fn handle_connection(
                         return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
                     }
                 }
+                AuthIdentity::TransferToken(tr) => {
+                    let allowed = (method == "GET"
+                        && path == "/api/v1/transfer/pull"
+                        && matches!(tr.scope.as_str(), "pull" | "full"))
+                        || (method == "POST"
+                            && path == "/api/v1/transfer/push"
+                            && matches!(tr.scope.as_str(), "push" | "full"));
+                    if !allowed {
+                        let payload = json!({
+                            "status": "error",
+                            "error": format!("Forbidden: Transfer token scope '{}' only permits transfer sync endpoints", tr.scope)
+                        })
+                        .to_string();
+                        return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+                    }
+                }
                 AuthIdentity::Anonymous => {
                     if needs_auth && auth_enforced {
                         let payload = json!({ "status": "error", "error": "Unauthorized: sign in or provide a valid Bearer API token" }).to_string();
@@ -780,6 +826,7 @@ fn handle_api(
                 AuthIdentity::AdminSession(u) => (true, "session", Some(u.clone())),
                 AuthIdentity::EnvMasterToken => (true, "env_token", None),
                 AuthIdentity::ScopedToken(_) => (true, "api_token", None),
+                AuthIdentity::TransferToken(_) => (true, "transfer_token", None),
                 AuthIdentity::Anonymous => (false, "none", None),
             };
             let payload = json!({
@@ -1009,6 +1056,268 @@ fn handle_api(
                 Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             }
         }
+        ("GET", "/api/v1/audit-logs") => {
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 500);
+            let logs = storage.list_audit_logs(limit).unwrap_or_default();
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "logs": logs }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("GET", "/api/v1/transfer-tokens") => {
+            let tokens = storage.list_transfer_tokens().unwrap_or_default();
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "tokens": tokens }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("POST", "/api/v1/transfer-tokens") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            let description = v.get("description").and_then(|s| s.as_str()).unwrap_or("");
+            let scope = v.get("scope").and_then(|s| s.as_str()).unwrap_or("pull");
+            let ttl_days = v.get("ttl_days").and_then(|n| n.as_u64());
+            match storage.create_transfer_token(name, description, scope, ttl_days) {
+                Ok((view, plain_token)) => {
+                    log_audit(&storage, identity, "transfer_token.create", &view.name, &format!("scope={}", view.scope));
+                    write_text(
+                        stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        &json!({ "status": "ok", "token": view, "plain_token": plain_token }).to_string(),
+                        true,
+                        None,
+                    )
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
+        ("DELETE", "/api/v1/transfer-tokens") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            let deleted = storage.delete_transfer_token(id).unwrap_or(false);
+            if deleted {
+                log_audit(&storage, identity, "transfer_token.revoke", id, "Revoked transfer token");
+            }
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/transfer/pull") => {
+            log_audit(&storage, identity, "transfer.pull", "bundle", "Exported cross-environment transfer bundle");
+            let payload = json!({
+                "status": "ok",
+                "format": "zeeml-cms-transfer-v1",
+                "exported_at": now_iso_utc(),
+                "entries": storage.list_entries().unwrap_or_default(),
+                "schemas": storage.list_schemas().unwrap_or_default(),
+                "components": storage.list_components().unwrap_or_default(),
+                "theme": storage.get_theme().unwrap_or_default(),
+                "layout": storage.get_site_layout().unwrap_or_default(),
+                "redirects": storage.list_redirects().unwrap_or_default(),
+                "custom_templates": storage.list_custom_templates().unwrap_or_default()
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/transfer/push") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let mut imported_entries = 0usize;
+            let mut imported_schemas = 0usize;
+            let mut imported_components = 0usize;
+            let mut imported_redirects = 0usize;
+            let mut imported_templates = 0usize;
+
+            if let Some(arr) = v.get("components").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Ok(c) = serde_json::from_value::<ComponentSchema>(item.clone()) {
+                        if storage.put_component(&c).is_ok() {
+                            imported_components += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = v.get("schemas").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Ok(sc) = serde_json::from_value::<ContentTypeSchema>(item.clone()) {
+                        if storage.put_schema(&sc).is_ok() {
+                            imported_schemas += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = v.get("entries").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Ok(e) = serde_json::from_value::<ContentEntry>(item.clone()) {
+                        if validate_entry(&e).is_ok() && storage.put_entry(&e).is_ok() {
+                            imported_entries += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(theme_val) = v.get("theme") {
+                if let Ok(t) = serde_json::from_value::<ThemeTokens>(theme_val.clone()) {
+                    let _ = storage.set_theme(&t);
+                }
+            }
+            if let Some(layout_val) = v.get("layout") {
+                if let Ok(l) = serde_json::from_value::<SiteLayout>(layout_val.clone()) {
+                    if validate_site_layout(&l).is_ok() {
+                        let _ = storage.set_site_layout(&l);
+                    }
+                }
+            }
+            if let Some(arr) = v.get("redirects").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Ok(r) = serde_json::from_value::<RedirectRule>(item.clone()) {
+                        if storage.put_redirect(&r).is_ok() {
+                            imported_redirects += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = v.get("custom_templates").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Ok(t) = serde_json::from_value::<StarterTemplate>(item.clone()) {
+                        if storage.put_custom_template(&t).is_ok() {
+                            imported_templates += 1;
+                        }
+                    }
+                }
+            }
+            let summary = format!(
+                "entries={imported_entries}, schemas={imported_schemas}, components={imported_components}, redirects={imported_redirects}, templates={imported_templates}"
+            );
+            log_audit(&storage, identity, "transfer.push", "bundle", &summary);
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({
+                    "status": "ok",
+                    "imported": {
+                        "entries": imported_entries,
+                        "schemas": imported_schemas,
+                        "components": imported_components,
+                        "redirects": imported_redirects,
+                        "custom_templates": imported_templates
+                    }
+                })
+                .to_string(),
+                true,
+                None,
+            )
+        }
+        ("GET", "/api/v1/settings/branding") => {
+            let branding = storage.get_admin_branding().unwrap_or_default();
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "branding": branding }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("POST", "/api/v1/settings/branding") => match serde_json::from_slice::<AdminBranding>(body) {
+            Ok(branding) => match storage.set_admin_branding(&branding) {
+                Ok(_) => {
+                    log_audit(&storage, identity, "branding.update", "admin_branding", &branding.app_title);
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "branding": branding }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid branding JSON: {e}") }).to_string(), true, None),
+        },
+        ("GET", "/api/v1/system/diagnostic") => {
+            let smtp = storage.get_smtp_config().unwrap_or_default();
+            let payload = json!({
+                "status": "ok",
+                "format": "zeeml-cms-diagnostic-v1",
+                "generated_at": now_iso_utc(),
+                "engine": "zeeml-cms-rust",
+                "version": env!("CARGO_PKG_VERSION"),
+                "env_mode": if cfg.is_prod { "production" } else { "development" },
+                "site_url": cfg.site_url,
+                "counts": {
+                    "entries": storage.list_entries().map(|v| v.len()).unwrap_or(0),
+                    "schemas": storage.list_schemas().map(|v| v.len()).unwrap_or(0),
+                    "components": storage.list_components().map(|v| v.len()).unwrap_or(0),
+                    "media": storage.list_media().map(|v| v.len()).unwrap_or(0),
+                    "redirects": storage.list_redirects().map(|v| v.len()).unwrap_or(0),
+                    "webhooks": storage.list_webhooks().map(|v| v.len()).unwrap_or(0),
+                    "api_tokens": storage.list_api_tokens().map(|v| v.len()).unwrap_or(0),
+                    "transfer_tokens": storage.list_transfer_tokens().map(|v| v.len()).unwrap_or(0),
+                    "admin_users": storage.list_admin_users().map(|v| v.len()).unwrap_or(0),
+                    "audit_logs": storage.count_audit_logs().unwrap_or(0),
+                    "crawl_events": storage.count_crawl_events().unwrap_or(0)
+                },
+                "security": {
+                    "has_admin": storage.has_admin_users().unwrap_or(false),
+                    "env_token_configured": cfg.api_token.is_some(),
+                    "public_api_policy": storage.get_public_api_policy().unwrap_or_default(),
+                    "smtp_configured": !smtp.host.trim().is_empty()
+                }
+            })
+            .to_string();
+            write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+        }
+        ("POST", "/api/v1/entries/workflow") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let slug = v.get("slug").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let stage = v.get("stage").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let note = v.get("note").and_then(|s| s.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if !matches!(stage, "draft" | "in_review" | "approved" | "published") {
+                return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Stage must be draft, in_review, approved, or published"}"#, true, None);
+            }
+            if let AuthIdentity::AdminSession(u) = identity {
+                if u.role == "author" && matches!(stage, "approved" | "published") {
+                    return write_text(stream, 403, "application/json; charset=utf-8", r#"{"status":"error","error":"Forbidden: Authors can only move entries to Draft or In Review"}"#, true, None);
+                }
+            }
+            let Ok(Some(mut entry)) = storage.get_entry_by_slug(slug) else {
+                return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Entry not found"}"#, true, None);
+            };
+            entry.review_stage = Some(stage.to_string());
+            if note.is_some() {
+                entry.review_note = note.clone();
+            }
+            if stage == "published" {
+                entry.status = EntryStatus::Published;
+            } else if stage == "draft" {
+                entry.status = EntryStatus::Draft;
+            }
+            entry.updated_at = now_iso_utc();
+            match storage.put_entry(&entry) {
+                Ok(rev_id) => {
+                    log_audit(
+                        &storage,
+                        identity,
+                        "workflow.transition",
+                        slug,
+                        &format!("stage={stage}{}", note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()),
+                    );
+                    if stage == "published" {
+                        dispatch_webhooks_async(
+                            Arc::clone(&storage),
+                            "entry.published",
+                            json!({ "slug": entry.slug, "workflow": true, "rev_id": rev_id }),
+                        );
+                    }
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "entry": entry, "rev_id": rev_id }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
         ("GET", "/api/v1/health") => {
             let entries_count = storage.list_entries().map(|v| v.len()).unwrap_or(0);
             let redirects_count = storage.list_redirects().map(|v| v.len()).unwrap_or(0);
@@ -1152,6 +1461,7 @@ fn handle_api(
                 }
                 match storage.put_entry(&entry) {
                     Ok(rev_id) => {
+                        log_audit(&storage, identity, "entry.save", &entry.slug, &format!("status={:?}, rev={rev_id}", entry.status));
                         let theme = storage.get_theme().unwrap_or_default();
                         let layout = storage.get_site_layout().unwrap_or_default();
                         let all_entries = storage.list_entries().unwrap_or_default();
@@ -1193,6 +1503,7 @@ fn handle_api(
             }
             let deleted = storage.delete_entry(slug).unwrap_or(false);
             if deleted {
+                log_audit(&storage, identity, "entry.delete", slug, "Deleted entry");
                 dispatch_webhooks_async(
                     Arc::clone(&storage),
                     "entry.deleted",
@@ -1532,6 +1843,7 @@ fn handle_api(
             let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
             let deleted = storage.delete_media(id).unwrap_or(false);
             if deleted {
+                log_audit(&storage, identity, "media.delete", id, "Deleted media asset");
                 dispatch_webhooks_async(
                     Arc::clone(&storage),
                     "media.deleted",

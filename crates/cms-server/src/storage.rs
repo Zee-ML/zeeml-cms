@@ -30,6 +30,8 @@ const SESSIONS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("admin_
 const API_TOKENS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("api_tokens");
 const SCHEMAS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("content_schemas");
 const COMPONENTS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("content_components");
+const AUDIT_LOGS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("audit_logs");
+const TRANSFER_TOKENS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("transfer_tokens");
 const CRAWL_EVENTS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("crawl_events");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +319,83 @@ impl Default for SmtpConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: u64,
+    pub actor: String,
+    pub role: String,
+    pub action: String,
+    pub target: String,
+    pub details: String,
+    pub created_at_epoch_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferToken {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// "pull" | "push" | "full"
+    pub scope: String,
+    pub token_prefix: String,
+    pub token_hash: String,
+    pub created_at_epoch_sec: u64,
+    pub expires_at_epoch_sec: Option<u64>,
+    pub last_used_at_epoch_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferTokenView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub token_prefix: String,
+    pub created_at_epoch_sec: u64,
+    pub expires_at_epoch_sec: Option<u64>,
+    pub last_used_at_epoch_sec: Option<u64>,
+}
+
+impl From<&TransferToken> for TransferTokenView {
+    fn from(t: &TransferToken) -> Self {
+        Self {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            description: t.description.clone(),
+            scope: t.scope.clone(),
+            token_prefix: t.token_prefix.clone(),
+            created_at_epoch_sec: t.created_at_epoch_sec,
+            expires_at_epoch_sec: t.expires_at_epoch_sec,
+            last_used_at_epoch_sec: t.last_used_at_epoch_sec,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminBranding {
+    #[serde(default = "default_brand_title")]
+    pub app_title: String,
+    #[serde(default)]
+    pub menu_logo_url: Option<String>,
+    #[serde(default)]
+    pub auth_logo_url: Option<String>,
+}
+
+fn default_brand_title() -> String {
+    "ZeeML CMS".to_string()
+}
+
+impl Default for AdminBranding {
+    fn default() -> Self {
+        Self {
+            app_title: default_brand_title(),
+            menu_logo_url: None,
+            auth_logo_url: None,
+        }
+    }
+}
+
 pub struct CmsStorage {
     cms_db: Database,
     crawl_db: Database,
@@ -376,6 +455,8 @@ impl CmsStorage {
                     translation_group: None,
                     publish_at: None,
                     unpublish_at: None,
+                    review_stage: Some("published".to_string()),
+                    review_note: None,
                     custom_fields: Default::default(),
                     blocks: vec![
                         Block::Hero {
@@ -415,6 +496,8 @@ impl CmsStorage {
             let _ = w.open_table(API_TOKENS_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(SCHEMAS_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(COMPONENTS_TABLE).map_err(|e| e.to_string())?;
+            let _ = w.open_table(AUDIT_LOGS_TABLE).map_err(|e| e.to_string())?;
+            let _ = w.open_table(TRANSFER_TOKENS_TABLE).map_err(|e| e.to_string())?;
 
             let mut settings = w.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
             if settings.get("theme").map_err(|e| e.to_string())?.is_none() {
@@ -988,6 +1071,228 @@ impl CmsStorage {
             let mut table = w.open_table(COMPONENTS_TABLE).map_err(|e| e.to_string())?;
             table
                 .insert(comp.id.as_str(), serialized.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---- Audit Logs (P4) ----
+
+    pub fn record_audit_log(
+        &self,
+        actor: &str,
+        role: &str,
+        action: &str,
+        target: &str,
+        details: &str,
+    ) -> Result<AuditLogEntry, String> {
+        const MAX_AUDIT_LOGS: usize = 2_000;
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        let entry;
+        {
+            let mut table = w.open_table(AUDIT_LOGS_TABLE).map_err(|e| e.to_string())?;
+            let next_id = table
+                .iter()
+                .map_err(|e| e.to_string())?
+                .next_back()
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .map(|(k, _)| k.value() + 1)
+                .unwrap_or(1);
+            entry = AuditLogEntry {
+                id: next_id,
+                actor: actor.chars().take(120).collect(),
+                role: role.chars().take(40).collect(),
+                action: action.chars().take(64).collect(),
+                target: target.chars().take(180).collect(),
+                details: details.chars().take(300).collect(),
+                created_at_epoch_sec: now_epoch_sec(),
+            };
+            let serialized = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+            table
+                .insert(next_id, serialized.as_str())
+                .map_err(|e| e.to_string())?;
+            let total = table.len().map_err(|e| e.to_string())? as usize;
+            if total > MAX_AUDIT_LOGS {
+                let oldest = table
+                    .iter()
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .map(|(k, _)| k.value());
+                if let Some(old_k) = oldest {
+                    let _ = table.remove(old_k);
+                }
+            }
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(entry)
+    }
+
+    pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(AUDIT_LOGS_TABLE).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(|e| e.to_string())? {
+            let (_, val) = item.map_err(|e| e.to_string())?;
+            if let Ok(a) = serde_json::from_str::<AuditLogEntry>(val.value()) {
+                out.push(a);
+            }
+        }
+        out.reverse();
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    pub fn count_audit_logs(&self) -> Result<u64, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(AUDIT_LOGS_TABLE).map_err(|e| e.to_string())?;
+        table.len().map_err(|e| e.to_string())
+    }
+
+    // ---- Transfer Tokens (P4 Cross-Environment Sync) ----
+
+    pub fn create_transfer_token(
+        &self,
+        name: &str,
+        description: &str,
+        scope: &str,
+        ttl_days: Option<u64>,
+    ) -> Result<(TransferTokenView, String), String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.len() > 80 {
+            return Err("Transfer token name must be 1 to 80 characters".to_string());
+        }
+        if !matches!(scope, "pull" | "push" | "full") {
+            return Err("Transfer token scope must be 'pull', 'push', or 'full'".to_string());
+        }
+        let raw_secret = format!("ztr_{}", random_hex(24)?);
+        let token_prefix: String = raw_secret.chars().take(12).collect();
+        let token_hash = sha256_hex(raw_secret.as_bytes());
+        let now = now_epoch_sec();
+        let expires_at_epoch_sec = ttl_days
+            .filter(|&d| d > 0)
+            .map(|d| now.saturating_add(d.saturating_mul(86_400)));
+        let token = TransferToken {
+            id: format!("tr_{}", random_hex(8)?),
+            name: clean_name.to_string(),
+            description: description.trim().chars().take(200).collect(),
+            scope: scope.to_string(),
+            token_prefix,
+            token_hash,
+            created_at_epoch_sec: now,
+            expires_at_epoch_sec,
+            last_used_at_epoch_sec: None,
+        };
+        let view = TransferTokenView::from(&token);
+        let serialized = serde_json::to_string(&token).map_err(|e| e.to_string())?;
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(TRANSFER_TOKENS_TABLE).map_err(|e| e.to_string())?;
+            table
+                .insert(token.id.as_str(), serialized.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok((view, raw_secret))
+    }
+
+    pub fn list_transfer_tokens(&self) -> Result<Vec<TransferTokenView>, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(TRANSFER_TOKENS_TABLE).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(|e| e.to_string())? {
+            let (_, val) = item.map_err(|e| e.to_string())?;
+            if let Ok(t) = serde_json::from_str::<TransferToken>(val.value()) {
+                out.push(TransferTokenView::from(&t));
+            }
+        }
+        out.sort_by(|a, b| b.created_at_epoch_sec.cmp(&a.created_at_epoch_sec));
+        Ok(out)
+    }
+
+    pub fn delete_transfer_token(&self, id: &str) -> Result<bool, String> {
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        let existed;
+        {
+            let mut table = w.open_table(TRANSFER_TOKENS_TABLE).map_err(|e| e.to_string())?;
+            existed = table.remove(id).map_err(|e| e.to_string())?.is_some();
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(existed)
+    }
+
+    pub fn verify_transfer_token(&self, raw_token: &str) -> Result<Option<TransferToken>, String> {
+        if !raw_token.starts_with("ztr_") || raw_token.len() < 20 {
+            return Ok(None);
+        }
+        let provided_hash = sha256_hex(raw_token.as_bytes());
+        let now = now_epoch_sec();
+        let mut matched: Option<TransferToken> = None;
+        {
+            let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+            let table = r.open_table(TRANSFER_TOKENS_TABLE).map_err(|e| e.to_string())?;
+            for item in table.iter().map_err(|e| e.to_string())? {
+                let (_, val) = item.map_err(|e| e.to_string())?;
+                if let Ok(tok) = serde_json::from_str::<TransferToken>(val.value()) {
+                    if constant_time_eq(tok.token_hash.as_bytes(), provided_hash.as_bytes()) {
+                        if let Some(exp) = tok.expires_at_epoch_sec {
+                            if exp < now {
+                                return Ok(None);
+                            }
+                        }
+                        matched = Some(tok);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mut tok) = matched {
+            tok.last_used_at_epoch_sec = Some(now);
+            if let Ok(serialized) = serde_json::to_string(&tok) {
+                if let Ok(w) = self.cms_db.begin_write() {
+                    if let Ok(mut table) = w.open_table(TRANSFER_TOKENS_TABLE) {
+                        let _ = table.insert(tok.id.as_str(), serialized.as_str());
+                    }
+                    let _ = w.commit();
+                }
+            }
+            return Ok(Some(tok));
+        }
+        Ok(None)
+    }
+
+    // ---- Admin White-Labeling (P4) ----
+
+    pub fn get_admin_branding(&self) -> Result<AdminBranding, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+        if let Some(val) = table.get("admin_branding").map_err(|e| e.to_string())? {
+            serde_json::from_str(val.value()).map_err(|e| e.to_string())
+        } else {
+            Ok(AdminBranding::default())
+        }
+    }
+
+    pub fn set_admin_branding(&self, branding: &AdminBranding) -> Result<(), String> {
+        if branding.app_title.trim().is_empty() || branding.app_title.len() > 60 {
+            return Err("App title must be 1 to 60 characters".to_string());
+        }
+        for url_opt in [&branding.menu_logo_url, &branding.auth_logo_url] {
+            if let Some(u) = url_opt {
+                if !u.trim().is_empty() && !zeeml_cms_core::blocks::is_safe_url(u) {
+                    return Err("Branding logo URL must be a safe relative or http(s) URL".to_string());
+                }
+            }
+        }
+        let serialized = serde_json::to_string(branding).map_err(|e| e.to_string())?;
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+            table
+                .insert("admin_branding", serialized.as_str())
                 .map_err(|e| e.to_string())?;
         }
         w.commit().map_err(|e| e.to_string())?;
@@ -2080,6 +2385,48 @@ mod tests {
         assert_eq!(replaced.id, asset.id);
         assert_eq!(replaced.url, asset.url);
         assert_eq!((replaced.width, replaced.height), (1200, 630));
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p4_audit_logs_transfer_tokens_and_branding() {
+        let tmp = std::env::temp_dir().join(format!("zeeml_cms_p4_test_{}", now_epoch_sec()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = CmsStorage::open(&tmp).expect("open temp store");
+
+        // 1. Audit log recording & listing
+        let a = store
+            .record_audit_log("owner@zeeml.test", "super_admin", "entry.save", "/about", "Published")
+            .unwrap();
+        assert_eq!(a.id, 1);
+        assert_eq!(store.list_audit_logs(10).unwrap().len(), 1);
+
+        // 2. Transfer tokens create, verify & revoke
+        let (tv, plain) = store
+            .create_transfer_token("Staging Pull", "Sync to staging", "pull", Some(7))
+            .unwrap();
+        assert!(plain.starts_with("ztr_"));
+        let verified = store.verify_transfer_token(&plain).unwrap().unwrap();
+        assert_eq!(verified.scope, "pull");
+        assert!(store.delete_transfer_token(&tv.id).unwrap());
+        assert!(store.verify_transfer_token(&plain).unwrap().is_none());
+
+        // 3. White-label branding validation & roundtrip
+        let b = AdminBranding {
+            app_title: "Acme Editorial".to_string(),
+            menu_logo_url: Some("/media/logo.png".to_string()),
+            auth_logo_url: None,
+        };
+        store.set_admin_branding(&b).unwrap();
+        assert_eq!(store.get_admin_branding().unwrap().app_title, "Acme Editorial");
+        let bad = AdminBranding {
+            app_title: "Bad".to_string(),
+            menu_logo_url: Some("javascript:alert(1)".to_string()),
+            auth_logo_url: None,
+        };
+        assert!(store.set_admin_branding(&bad).is_err());
 
         drop(store);
         let _ = fs::remove_dir_all(&tmp);

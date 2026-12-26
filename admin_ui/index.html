@@ -10,7 +10,8 @@
 <body>
   <header class="zcms-topbar">
     <div class="zcms-brand">
-      <strong>ZeeML CMS</strong>
+      <img id="zcms-brand-logo" class="is-hidden" alt="Admin Logo" style="height:22px;width:auto;border-radius:4px">
+      <strong id="zcms-brand-title">ZeeML CMS</strong>
       <span class="zcms-badge" id="zcms-engine-badge">Connecting...</span>
       <span class="zcms-badge zcms-badge-subtle" id="zcms-wasm-badge">Preview: API</span>
       <button type="button" class="zcms-badge zcms-badge-warn" id="zcms-auth-badge" title="Click for production security setup">Dev · Open</button>
@@ -29,6 +30,7 @@
       <button type="button" class="zcms-tab" data-tab="redirects">Redirects</button>
       <button type="button" class="zcms-tab" data-tab="integrations">Integrations</button>
       <button type="button" class="zcms-tab" data-tab="security">Security &amp; Tokens</button>
+      <button type="button" class="zcms-tab" data-tab="governance">Governance</button>
       <button type="button" class="zcms-tab" data-tab="headless">Headless API</button>
     </nav>
     <div class="zcms-top-actions zcms-btn-group">
@@ -44,7 +46,8 @@
     <div class="zcms-auth-card">
       <div class="zcms-row-between" style="margin-bottom:.75rem">
         <div>
-          <strong style="font-size:1.1rem">ZeeML CMS</strong>
+          <img id="zcms-auth-logo" class="is-hidden" alt="Brand Logo" style="height:28px;width:auto;margin-bottom:.35rem;display:block">
+          <strong id="zcms-auth-app-title" style="font-size:1.1rem">ZeeML CMS</strong>
           <div class="zcms-muted" id="zcms-auth-subtitle">Sign in to manage your site</div>
         </div>
         <button type="button" id="zcms-auth-dismiss" class="zcms-btn zcms-btn-ghost is-hidden">Skip for Dev</button>
@@ -261,6 +264,22 @@ ZEEML_CMS_DATA_DIR=./data</pre>
         <label>Schedule Publish (UTC) <input id="f-publish-at" type="datetime-local"></label>
         <label>Schedule Unpublish (UTC) <input id="f-unpublish-at" type="datetime-local"></label>
         <label style="justify-content:flex-end"><span class="zcms-muted" style="font-size:11px">Auto-publishes Drafts / archives Published pages on schedule.</span></label>
+      </div>
+
+      <div id="zcms-workflow-bar" class="zcms-card">
+        <div class="zcms-row-between" style="margin-bottom:.45rem">
+          <div class="zcms-btn-group">
+            <strong>Review Workflow:</strong>
+            <span id="wf-stage-badge" class="zcms-badge zcms-badge-subtle">draft</span>
+          </div>
+          <div class="zcms-btn-group">
+            <button type="button" class="zcms-btn" data-wf-stage="draft">Draft</button>
+            <button type="button" class="zcms-btn" data-wf-stage="in_review">Submit for Review</button>
+            <button type="button" class="zcms-btn" data-wf-stage="approved">Approve</button>
+            <button type="button" class="zcms-btn zcms-btn-primary" data-wf-stage="published">Approve &amp; Publish</button>
+          </div>
+        </div>
+        <input id="wf-note" type="text" placeholder="Optional editorial review note (recorded in Audit Log)..." style="width:100%" aria-label="Editorial review note">
       </div>
 
       <div id="zcms-custom-fields-card" class="zcms-card is-hidden">
@@ -903,6 +922,77 @@ ZEEML_CMS_DATA_DIR=./data</pre>
           <input id="smtp-test-to" type="email" placeholder="Test recipient email..." style="flex:1" aria-label="Test email recipient">
           <button type="button" id="smtp-test-btn" class="zcms-btn">Send Test Email</button>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: GOVERNANCE, AUDIT LOGS, TRANSFER TOKENS & WHITE-LABEL (P4) -->
+  <section id="tab-governance" class="zcms-view zcms-container">
+    <div class="zcms-row-between">
+      <div>
+        <h2 style="margin:0">Governance, Audit Logs &amp; Multi-Environment Ops</h2>
+        <p class="zcms-muted" style="margin:.25rem 0 0">100% free immutable audit logs, cross-environment Transfer Tokens (<code>push</code>/<code>pull</code>), white-label branding, and diagnostic snapshots.</p>
+      </div>
+      <button type="button" id="zcms-diag-btn" class="zcms-btn zcms-btn-primary">Download Diagnostic Snapshot</button>
+    </div>
+
+    <div class="zcms-two-col" style="margin-top:1rem">
+      <div class="zcms-card">
+        <h3>Transfer Tokens (Cross-Environment Sync)</h3>
+        <div id="zcms-new-tr-banner" class="zcms-token-reveal is-hidden">
+          <strong>Copy your Transfer Token now — shown once:</strong>
+          <div class="zcms-row-between" style="margin-top:.4rem;gap:.5rem">
+            <code id="zcms-new-tr-value" style="word-break:break-all;font-size:12px"></code>
+            <button type="button" id="zcms-copy-new-tr" class="zcms-btn zcms-btn-primary">Copy</button>
+          </div>
+        </div>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr">
+          <label>Name <input id="tr-name" type="text" placeholder="Staging Sync"></label>
+          <label>Scope
+            <select id="tr-scope">
+              <option value="pull">Pull Only (Export)</option>
+              <option value="push">Push Only (Import)</option>
+              <option value="full">Full (Pull &amp; Push)</option>
+            </select>
+          </label>
+          <label>Expiration
+            <select id="tr-ttl">
+              <option value="7">7 Days</option>
+              <option value="30" selected>30 Days</option>
+              <option value="0">Unlimited</option>
+            </select>
+          </label>
+          <label>Description <input id="tr-desc" type="text" placeholder="CI/CD staging mirror"></label>
+        </div>
+        <button type="button" id="tr-create-btn" class="zcms-btn zcms-btn-primary" style="margin-top:.65rem">Generate Transfer Token</button>
+        <ul id="zcms-tr-list" class="zcms-list" style="margin-top:.75rem"></ul>
+      </div>
+
+      <div class="zcms-card">
+        <h3>Admin White-Labeling</h3>
+        <p class="zcms-muted" style="margin-top:0;font-size:12px">Customize the Admin Studio brand title, topbar logo, and login screen logo.</p>
+        <div class="zcms-theme-grid" style="grid-template-columns:1fr">
+          <label>Admin App Title <input id="wl-title" type="text" placeholder="ZeeML CMS"></label>
+          <label>Topbar Menu Logo URL <input id="wl-menu-logo" type="text" placeholder="/media/logo.png"></label>
+          <label>Login Screen Logo URL <input id="wl-auth-logo" type="text" placeholder="/media/logo.png"></label>
+        </div>
+        <button type="button" id="wl-save-btn" class="zcms-btn zcms-btn-primary" style="margin-top:.75rem">Save Branding</button>
+      </div>
+    </div>
+
+    <div class="zcms-card" style="margin-top:1rem">
+      <div class="zcms-row-between" style="margin-bottom:.65rem">
+        <h3 style="margin:0">Immutable Audit Logs</h3>
+        <div class="zcms-btn-group">
+          <input id="al-search" type="search" placeholder="Filter actor, action, target..." aria-label="Filter audit logs">
+          <button type="button" id="al-refresh-btn" class="zcms-btn">Refresh</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="zcms-admin-table">
+          <thead><tr><th>Time</th><th>Actor</th><th>Role</th><th>Action</th><th>Target</th><th>Details</th></tr></thead>
+          <tbody id="zcms-audit-logs-body"></tbody>
+        </table>
       </div>
     </div>
   </section>

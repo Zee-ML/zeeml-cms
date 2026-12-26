@@ -202,6 +202,8 @@ mod tests {
             translation_group: None,
             publish_at: None,
             unpublish_at: None,
+            review_stage: None,
+            review_note: None,
             custom_fields: Default::default(),
             blocks: vec![
                 Block::Hero {
