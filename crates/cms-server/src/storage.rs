@@ -565,15 +565,8 @@ impl CmsStorage {
     }
 
     pub fn set_custom_theme_shell(&self, shell: &CustomThemeShell) -> Result<(), String> {
-        let lower_h = shell.custom_header_html.to_ascii_lowercase();
-        let lower_f = shell.custom_footer_html.to_ascii_lowercase();
-        if lower_h.contains("<script")
-            || lower_f.contains("<script")
-            || lower_h.contains("javascript:")
-            || lower_f.contains("javascript:")
-        {
-            return Err("Custom HTML shell cannot contain <script> or javascript: URLs".to_string());
-        }
+        zeeml_cms_core::validate_custom_shell_html(&shell.custom_header_html)?;
+        zeeml_cms_core::validate_custom_shell_html(&shell.custom_footer_html)?;
         let serialized = serde_json::to_string(shell).map_err(|e| e.to_string())?;
         let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -2069,6 +2062,7 @@ impl CmsStorage {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn read_media_bytes(&self, id: &str) -> Result<Option<(MediaAsset, Vec<u8>)>, String> {
         let clean = match sanitize_media_id(id) {
             Some(c) => c,
@@ -2083,6 +2077,28 @@ impl CmsStorage {
         let file_path = self.media_dir.join(&clean);
         match fs::read(&file_path) {
             Ok(bytes) => Ok(Some((asset, bytes))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Opens a media file handle and returns `(asset, File, total_bytes)` for O(1) RAM streaming.
+    pub fn open_media_file(&self, id: &str) -> Result<Option<(MediaAsset, fs::File, u64)>, String> {
+        let clean = match sanitize_media_id(id) {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(MEDIA_TABLE).map_err(|e| e.to_string())?;
+        let asset: MediaAsset = match table.get(clean.as_str()).map_err(|e| e.to_string())? {
+            Some(val) => serde_json::from_str(val.value()).map_err(|e| e.to_string())?,
+            None => return Ok(None),
+        };
+        let file_path = self.media_dir.join(&clean);
+        match fs::File::open(&file_path) {
+            Ok(file) => {
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                Ok(Some((asset, file, len)))
+            }
             Err(_) => Ok(None),
         }
     }

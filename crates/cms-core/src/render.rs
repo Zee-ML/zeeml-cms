@@ -545,18 +545,215 @@ fn to_privacy_video_embed_url(raw: &str) -> Option<String> {
     None
 }
 
-fn sanitize_custom_shell_html(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("<script")
-        || lower.contains("javascript:")
-        || lower.contains("onerror=")
-        || lower.contains("onload=")
-        || lower.contains("onclick=")
-        || lower.contains("<iframe")
-    {
-        return String::new();
+const ALLOWED_SHELL_TAGS: &[&str] = &[
+    "header", "footer", "nav", "div", "span", "a", "img", "p", "ul", "ol", "li", "h1", "h2", "h3",
+    "h4", "h5", "h6", "strong", "em", "small", "br", "hr", "section", "aside", "figure",
+    "figcaption", "button", "time",
+];
+
+fn is_allowed_shell_attr(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "class"
+            | "id"
+            | "href"
+            | "src"
+            | "alt"
+            | "title"
+            | "rel"
+            | "target"
+            | "width"
+            | "height"
+            | "loading"
+            | "role"
+            | "datetime"
+    ) || name_lower.starts_with("aria-")
+        || name_lower.starts_with("data-")
+}
+
+/// Parses HTML attributes from the inner portion of an opening tag (after the tag name).
+/// Returns `(attr_name_lower, attr_value)` pairs.
+fn parse_html_attrs(input: &str) -> Vec<(String, String)> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = input[name_start..i].to_ascii_lowercase();
+        if name.is_empty() {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let v = input[v_start..i].to_string();
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                input[v_start..i].to_string()
+            }
+        } else {
+            String::new()
+        };
+        out.push((name, val));
     }
-    raw.to_string()
+    out
+}
+
+/// Validates Tier-2 Custom Theme Shell HTML against a strict tag & attribute allowlist.
+pub fn validate_custom_shell_html(raw: &str) -> Result<(), String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = raw[i + 1..].find('>') else {
+                return Err("Custom HTML shell contains an unclosed '<' tag".to_string());
+            };
+            let tag_inner = raw[i + 1..i + 1 + rel_end].trim();
+            i = i + 2 + rel_end;
+            if tag_inner.starts_with("!--") && tag_inner.ends_with("--") {
+                continue;
+            }
+            let is_closing = tag_inner.starts_with('/');
+            let body = tag_inner.trim_start_matches('/').trim_end_matches('/').trim();
+            let mut split = body.splitn(2, |c: char| c.is_ascii_whitespace());
+            let tag_name = split.next().unwrap_or("").to_ascii_lowercase();
+            if !ALLOWED_SHELL_TAGS.contains(&tag_name.as_str()) {
+                return Err(format!(
+                    "Custom HTML shell disallows <{tag_name}> tag (only structural HTML tags are permitted)"
+                ));
+            }
+            if !is_closing {
+                if let Some(attr_str) = split.next() {
+                    for (k, v) in parse_html_attrs(attr_str) {
+                        if k.starts_with("on") || !is_allowed_shell_attr(&k) {
+                            return Err(format!(
+                                "Custom HTML shell disallows attribute '{k}' on <{tag_name}>"
+                            ));
+                        }
+                        if matches!(k.as_str(), "href" | "src") && !v.trim().is_empty() && !is_safe_url(&v) {
+                            return Err(format!(
+                                "Custom HTML shell disallows unsafe URL in '{k}' attribute"
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Strict allowlist sanitizer for Tier-2 Custom Theme Shell HTML (defense-in-depth at render time).
+pub fn sanitize_custom_shell_html(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut out = String::with_capacity(raw.len());
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = raw[i + 1..].find('>') else {
+                out.push_str("&lt;");
+                i += 1;
+                continue;
+            };
+            let tag_inner = raw[i + 1..i + 1 + rel_end].trim();
+            i = i + 2 + rel_end;
+            if tag_inner.starts_with("!--") {
+                continue;
+            }
+            let is_closing = tag_inner.starts_with('/');
+            let is_self_closing = tag_inner.ends_with('/');
+            let body = tag_inner.trim_start_matches('/').trim_end_matches('/').trim();
+            let mut split = body.splitn(2, |c: char| c.is_ascii_whitespace());
+            let tag_name = split.next().unwrap_or("").to_ascii_lowercase();
+            if !ALLOWED_SHELL_TAGS.contains(&tag_name.as_str()) {
+                // For dangerous container elements, skip until their closing tag if present
+                if !is_closing
+                    && matches!(
+                        tag_name.as_str(),
+                        "script" | "style" | "iframe" | "svg" | "object" | "embed" | "math"
+                    )
+                {
+                    let close_pat = format!("</{tag_name}");
+                    if let Some(close_pos) = raw[i..].to_ascii_lowercase().find(&close_pat) {
+                        let after = i + close_pos + close_pat.len();
+                        if let Some(gt) = raw[after..].find('>') {
+                            i = after + gt + 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if is_closing {
+                out.push_str(&format!("</{tag_name}>"));
+                continue;
+            }
+            out.push('<');
+            out.push_str(&tag_name);
+            if let Some(attr_str) = split.next() {
+                for (k, v) in parse_html_attrs(attr_str) {
+                    if k.starts_with("on") || !is_allowed_shell_attr(&k) {
+                        continue;
+                    }
+                    if matches!(k.as_str(), "href" | "src") && !v.trim().is_empty() && !is_safe_url(&v) {
+                        continue;
+                    }
+                    out.push(' ');
+                    out.push_str(&k);
+                    if !v.is_empty() {
+                        out.push_str("=\"");
+                        out.push_str(&escape_html(&v));
+                        out.push('"');
+                    }
+                }
+            }
+            if is_self_closing {
+                out.push_str(" />");
+            } else {
+                out.push('>');
+            }
+        } else {
+            let next_lt = raw[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
+            out.push_str(&raw[i..next_lt]);
+            i = next_lt;
+        }
+    }
+    out
 }
 
 fn render_site_header(layout: &SiteLayout) -> String {

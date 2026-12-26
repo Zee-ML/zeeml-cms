@@ -11,11 +11,11 @@ use crate::webhooks::{deliver_webhook_now, dispatch_webhooks_async, download_rem
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
     analyze_site_health_with_layout, audit_entry, find_starter_template, list_starter_templates,
     render_document_html_with_context, render_document_html_with_shell, render_entry_markdown,
@@ -241,6 +241,66 @@ fn percent_decode(input: &str) -> String {
 
 const SESSION_COOKIE_NAME: &str = "zcms_session";
 const SESSION_TTL_SECS: u64 = 7 * 86_400;
+const LOGIN_WINDOW_SECS: u64 = 900; // 15 minutes
+const LOGIN_MAX_FAILURES: usize = 5;
+
+struct LoginRateLimiter {
+    buckets: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl LoginRateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_locked(&self, keys: &[String]) -> Option<u64> {
+        let now = Instant::now();
+        let window = Duration::from_secs(LOGIN_WINDOW_SECS);
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut max_retry: Option<u64> = None;
+        for k in keys {
+            if let Some(times) = map.get_mut(k) {
+                times.retain(|t| now.duration_since(*t) < window);
+                if times.len() >= LOGIN_MAX_FAILURES {
+                    let oldest = times[0];
+                    let elapsed = now.duration_since(oldest).as_secs();
+                    let retry = LOGIN_WINDOW_SECS.saturating_sub(elapsed).max(1);
+                    max_retry = Some(max_retry.map_or(retry, |cur| cur.max(retry)));
+                }
+            }
+        }
+        max_retry
+    }
+
+    fn record_failure(&self, keys: &[String]) {
+        let now = Instant::now();
+        let window = Duration::from_secs(LOGIN_WINDOW_SECS);
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.retain(|_, v| {
+                v.retain(|t| now.duration_since(*t) < window);
+                !v.is_empty()
+            });
+        }
+        for k in keys {
+            let entry = map.entry(k.clone()).or_default();
+            entry.retain(|t| now.duration_since(*t) < window);
+            entry.push(now);
+        }
+    }
+
+    fn clear_key(&self, key: &str) {
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key);
+    }
+}
+
+fn login_limiter() -> &'static LoginRateLimiter {
+    static LIMITER: OnceLock<LoginRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(LoginRateLimiter::new)
+}
 
 enum AuthIdentity {
     AdminSession(AdminUserPublic),
@@ -319,6 +379,7 @@ fn required_permission(method: &str, path: &str) -> &'static str {
         || path.starts_with("/api/v1/users")
         || path.starts_with("/api/v1/settings/")
         || path.starts_with("/api/v1/system/")
+        || path.starts_with("/api/v1/audit-logs")
     {
         return "admin:full";
     }
@@ -542,8 +603,7 @@ pub(crate) fn handle_connection(
         if let Some((k, v)) = trimmed.split_once(':') {
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                let cap = if path.starts_with("/api/v1/media") { 32 * 1024 * 1024 } else { 8 * 1024 * 1024 };
-                content_length = val.parse::<usize>().unwrap_or(0).min(cap);
+                content_length = val.parse::<usize>().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("range") {
                 range_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("user-agent") {
@@ -560,11 +620,6 @@ pub(crate) fn handle_connection(
                 host_header = Some(val.to_string());
             }
         }
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
     }
 
     // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
@@ -593,43 +648,72 @@ pub(crate) fn handle_connection(
         return write_text(&mut stream, 404, "text/plain; charset=utf-8", "Wasm module not built", true, None);
     }
 
-    // 2. Public Media serving (/media/<id>) with HTTP 206 Partial Content Range streaming for video/audio
+    // 2. Public Media serving (/media/<id>) with O(1) RAM streaming & RFC 9110 HTTP 206/416 Range support
     if method == "GET" && path.starts_with("/media/") {
         let id = path.trim_start_matches("/media/");
-        return match storage.read_media_bytes(id) {
-            Ok(Some((asset, bytes))) => {
-                let total = bytes.len();
+        return match storage.open_media_file(id) {
+            Ok(Some((asset, mut file, total))) => {
                 if let Some(ref rng) = range_header {
-                    if let Some(spec) = rng.trim().strip_prefix("bytes=") {
-                        if let Some((s_str, e_str)) = spec.split_once('-') {
-                            let start = s_str.trim().parse::<usize>().unwrap_or(0);
-                            let end = e_str
-                                .trim()
-                                .parse::<usize>()
-                                .ok()
-                                .map(|e| e.min(total.saturating_sub(1)))
-                                .unwrap_or_else(|| total.saturating_sub(1));
+                    let parsed_range = rng.trim().strip_prefix("bytes=").and_then(|spec| {
+                        let first = spec.split(',').next()?.trim();
+                        let (s_str, e_str) = first.split_once('-')?;
+                        let s_trim = s_str.trim();
+                        let e_trim = e_str.trim();
+                        if total == 0 {
+                            return None;
+                        }
+                        if s_trim.is_empty() {
+                            // Suffix range: bytes=-N
+                            let suffix = e_trim.parse::<u64>().ok()?;
+                            if suffix == 0 {
+                                return None;
+                            }
+                            let start = total.saturating_sub(suffix);
+                            Some((start, total - 1))
+                        } else {
+                            let start = s_trim.parse::<u64>().ok()?;
+                            let end = if e_trim.is_empty() {
+                                total - 1
+                            } else {
+                                e_trim.parse::<u64>().ok()?.min(total - 1)
+                            };
                             if start <= end && start < total {
-                                let slice = &bytes[start..=end];
+                                Some((start, end))
+                            } else {
+                                None
+                            }
+                        }
+                    });
+                    match parsed_range {
+                        Some((start, end)) => {
+                            let slice_len = end - start + 1;
+                            if file.seek(SeekFrom::Start(start)).is_ok() {
                                 let hdr = format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                                    asset.mime,
-                                    slice.len()
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {slice_len}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                                    asset.mime
                                 );
                                 stream.write_all(hdr.as_bytes())?;
-                                stream.write_all(slice)?;
+                                let mut limited = file.take(slice_len);
+                                io::copy(&mut limited, &mut stream)?;
                                 return stream.flush();
                             }
                         }
+                        None => {
+                            let hdr = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                            );
+                            stream.write_all(hdr.as_bytes())?;
+                            return stream.flush();
+                        }
                     }
                 }
-                let etag = fnv1a_etag(&bytes);
+                let etag = format!("W/\"{}-{}-{}\"", asset.id, total, asset.created_at_epoch_sec);
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nETag: {etag}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                     asset.mime
                 );
                 stream.write_all(hdr.as_bytes())?;
-                stream.write_all(&bytes)?;
+                io::copy(&mut file, &mut stream)?;
                 stream.flush()
             }
             _ => write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Media Not Found", true, None),
@@ -719,6 +803,28 @@ pub(crate) fn handle_connection(
                 return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
             }
         }
+
+        // Enforce strict body cap AFTER auth/CSRF checks (prevents unauthenticated memory exhaustion)
+        let body_cap: usize = if path.starts_with("/api/v1/media") {
+            70 * 1024 * 1024 // Accommodates 50 MB Base64-encoded video uploads
+        } else if is_public_auth || is_public_form {
+            256 * 1024 // 256 KB cap for unauthenticated auth/form endpoints
+        } else {
+            8 * 1024 * 1024
+        };
+        if content_length > body_cap {
+            let payload = json!({
+                "status": "error",
+                "error": format!("Payload Too Large: request exceeds {body_cap} byte limit")
+            })
+            .to_string();
+            return write_text(&mut stream, 413, "application/json; charset=utf-8", &payload, true, None);
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+
         return handle_api(
             method,
             path,
@@ -728,6 +834,7 @@ pub(crate) fn handle_connection(
             storage,
             &identity,
             cookie_header.as_deref(),
+            &peer_ip,
             &mut stream,
         );
     }
@@ -849,6 +956,7 @@ fn handle_api(
     storage: Arc<CmsStorage>,
     identity: &AuthIdentity,
     cookie_header: Option<&str>,
+    peer_ip: &str,
     stream: &mut TcpStream,
 ) -> Result<(), std::io::Error> {
     match (method, path) {
@@ -904,16 +1012,40 @@ fn handle_api(
             let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
             let password = v.get("password").and_then(|s| s.as_str()).unwrap_or("");
+            let email_key = format!("email:{}", email.trim().to_ascii_lowercase());
+            let ip_key = format!("ip:{peer_ip}");
+            let rate_keys = vec![ip_key, email_key.clone()];
+            if let Some(retry_after) = login_limiter().check_locked(&rate_keys) {
+                let payload = json!({
+                    "status": "error",
+                    "error": format!("Too many failed login attempts. Try again in {retry_after} seconds."),
+                    "retry_after_secs": retry_after
+                })
+                .to_string();
+                let hdr = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nRetry-After: {retry_after}\r\nX-Robots-Tag: noindex, nofollow\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(hdr.as_bytes())?;
+                stream.write_all(payload.as_bytes())?;
+                return stream.flush();
+            }
             match storage.authenticate_admin(email, password) {
-                Ok(Some(user)) => match storage.create_session(&user, SESSION_TTL_SECS) {
-                    Ok((raw_sess, _)) => {
-                        let cookie = build_session_cookie(&raw_sess, SESSION_TTL_SECS, cfg.is_prod);
-                        let payload = json!({ "status": "ok", "user": AdminUserPublic::from(&user) }).to_string();
-                        write_text_with_cookie(stream, 200, "application/json; charset=utf-8", &payload, true, Some(&cookie))
+                Ok(Some(user)) => {
+                    login_limiter().clear_key(&email_key);
+                    match storage.create_session(&user, SESSION_TTL_SECS) {
+                        Ok((raw_sess, _)) => {
+                            let cookie = build_session_cookie(&raw_sess, SESSION_TTL_SECS, cfg.is_prod);
+                            let payload = json!({ "status": "ok", "user": AdminUserPublic::from(&user) }).to_string();
+                            write_text_with_cookie(stream, 200, "application/json; charset=utf-8", &payload, true, Some(&cookie))
+                        }
+                        Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
                     }
-                    Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
-                },
-                Ok(None) => write_text(stream, 401, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid email or password"}"#, true, None),
+                }
+                Ok(None) => {
+                    login_limiter().record_failure(&rate_keys);
+                    write_text(stream, 401, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid email or password"}"#, true, None)
+                }
                 Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             }
         }
@@ -1187,12 +1319,26 @@ fn handle_api(
                     }
                 }
             }
+            let mut rejected_entries = 0usize;
+            let all_schemas = storage.list_schemas().unwrap_or_default();
+            let all_components = storage.list_components().unwrap_or_default();
+            let mut existing_entries = storage.list_entries().unwrap_or_default();
             if let Some(arr) = v.get("entries").and_then(|a| a.as_array()) {
                 for item in arr {
                     if let Ok(e) = serde_json::from_value::<ContentEntry>(item.clone()) {
-                        if validate_entry(&e).is_ok() && storage.put_entry(&e).is_ok() {
+                        let schema_ok = match all_schemas.iter().find(|s| s.id == e.collection) {
+                            Some(sc) => validate_entry_against_schema_with_components(&e, sc, &existing_entries, &all_components).is_ok(),
+                            None => true,
+                        };
+                        if validate_entry(&e).is_ok() && schema_ok && storage.put_entry(&e).is_ok() {
                             imported_entries += 1;
+                            existing_entries.retain(|ex| ex.slug != e.slug);
+                            existing_entries.push(e);
+                        } else {
+                            rejected_entries += 1;
                         }
+                    } else {
+                        rejected_entries += 1;
                     }
                 }
             }
@@ -1238,6 +1384,7 @@ fn handle_api(
                     "status": "ok",
                     "imported": {
                         "entries": imported_entries,
+                        "rejected_entries": rejected_entries,
                         "schemas": imported_schemas,
                         "components": imported_components,
                         "redirects": imported_redirects,
@@ -1374,8 +1521,9 @@ fn handle_api(
             write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
         }
         ("GET", "/api/v1/entries") => {
-            let is_anon = matches!(identity, AuthIdentity::Anonymous);
-            let schemas = if is_anon {
+            let strip_private = matches!(identity, AuthIdentity::Anonymous)
+                || matches!(identity, AuthIdentity::ScopedToken(t) if t.scope != "full_access");
+            let schemas = if strip_private {
                 storage.list_schemas().unwrap_or_default()
             } else {
                 vec![]
@@ -1383,7 +1531,7 @@ fn handle_api(
             if let Some(slug) = query.get("slug") {
                 match storage.get_entry_by_slug(slug) {
                     Ok(Some(mut entry)) => {
-                        if is_anon {
+                        if strip_private {
                             if let Some(sc) = schemas.iter().find(|s| s.id == entry.collection) {
                                 strip_private_fields(&mut entry, sc);
                             }
@@ -1416,7 +1564,7 @@ fn handle_api(
                                                 .iter()
                                                 .filter_map(|sl| all_entries.iter().find(|e| &e.slug == sl).cloned())
                                                 .collect();
-                                            if is_anon {
+                                            if strip_private {
                                                 for r in &mut resolved {
                                                     if let Some(rsc) = all_schemas.iter().find(|s| s.id == r.collection) {
                                                         strip_private_fields(r, rsc);
@@ -1449,7 +1597,7 @@ fn handle_api(
                 }
             } else {
                 let mut entries = storage.list_entries().unwrap_or_default();
-                if is_anon && !schemas.is_empty() {
+                if strip_private && !schemas.is_empty() {
                     for entry in &mut entries {
                         if let Some(sc) = schemas.iter().find(|s| s.id == entry.collection) {
                             strip_private_fields(entry, sc);
@@ -2171,7 +2319,10 @@ fn write_bytes_ext(
         404 => "Not Found",
         409 => "Conflict",
         410 => "Gone",
+        413 => "Payload Too Large",
         414 => "URI Too Long",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -2192,4 +2343,43 @@ fn write_bytes_ext(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_token_blocked_from_audit_logs() {
+        let tok = ApiToken {
+            id: "tok_1".to_string(),
+            name: "Frontend Read".to_string(),
+            description: String::new(),
+            scope: "read_only".to_string(),
+            permissions: vec![],
+            token_hash: String::new(),
+            token_prefix: "zml_".to_string(),
+            created_at_epoch_sec: 0,
+            expires_at_epoch_sec: None,
+            last_used_at_epoch_sec: None,
+        };
+        assert_eq!(required_permission("GET", "/api/v1/audit-logs"), "admin:full");
+        assert!(!token_allows(&tok, "GET", "/api/v1/audit-logs"));
+        assert!(token_allows(&tok, "GET", "/api/v1/entries"));
+    }
+
+    #[test]
+    fn login_rate_limiter_locks_after_five_failures() {
+        let limiter = LoginRateLimiter::new();
+        let keys = vec!["ip:127.0.0.1".to_string(), "email:test@example.com".to_string()];
+        for _ in 0..4 {
+            limiter.record_failure(&keys);
+            assert!(limiter.check_locked(&keys).is_none());
+        }
+        limiter.record_failure(&keys);
+        assert!(limiter.check_locked(&keys).is_some());
+        limiter.clear_key("ip:127.0.0.1");
+        limiter.clear_key("email:test@example.com");
+        assert!(limiter.check_locked(&keys).is_none());
+    }
 }

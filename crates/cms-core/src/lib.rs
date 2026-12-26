@@ -20,7 +20,8 @@ pub use render::{
     build_json_ld, escape_html, render_blocks_html, render_blocks_html_with_entries,
     render_document_html, render_document_html_full, render_document_html_with_context,
     render_document_html_with_shell, render_entry_markdown, render_inline_markdown,
-    render_llms_txt, render_rss_xml, render_sitemap_xml,
+    render_llms_txt, render_rss_xml, render_sitemap_xml, sanitize_custom_shell_html,
+    validate_custom_shell_html,
 };
 pub use schemas::{
     strip_private_fields, validate_component_schema, validate_entry_against_schema,
@@ -376,5 +377,29 @@ mod tests {
             &layout,
         );
         assert!(report.orphan_pages.is_empty(), "Nav-linked /about should not be orphan: {:?}", report.orphan_pages);
+    }
+
+    #[test]
+    fn custom_shell_html_allowlist_blocks_xss_and_preserves_structure() {
+        let safe = r#"<header class="top-bar"><nav aria-label="Main"><a href="/docs" class="nav-link">Docs</a></nav></header>"#;
+        assert!(validate_custom_shell_html(safe).is_ok());
+        let cleaned = sanitize_custom_shell_html(safe);
+        assert!(cleaned.contains("<header class=\"top-bar\">"));
+        assert!(cleaned.contains("href=\"/docs\""));
+
+        // Must reject inline event handlers & dangerous tags
+        assert!(validate_custom_shell_html(r#"<div onmouseover="alert(1)">Hi</div>"#).is_err());
+        assert!(validate_custom_shell_html(r#"<svg onload="alert(1)"></svg>"#).is_err());
+        assert!(validate_custom_shell_html(r#"<object data="x"></object>"#).is_err());
+        assert!(validate_custom_shell_html(r#"<a href="javascript:alert(1)">Click</a>"#).is_err());
+
+        // Defense-in-depth sanitizer strips disallowed attributes and tags even on raw input
+        let stripped = sanitize_custom_shell_html(
+            r#"<div onmouseover="x()" class="ok"><svg onload="y()">bad</svg><a href="javascript:z()">Link</a></div>"#,
+        );
+        assert!(!stripped.contains("onmouseover"));
+        assert!(!stripped.contains("<svg"));
+        assert!(!stripped.contains("javascript:"));
+        assert!(stripped.contains("class=\"ok\""));
     }
 }

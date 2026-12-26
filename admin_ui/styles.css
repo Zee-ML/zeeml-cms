@@ -178,15 +178,6 @@ body {
   font-size: 16px;
   cursor: pointer;
 }
-.zcms-subnav-bar {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  flex-wrap: wrap;
-  padding: 0.5rem 1.25rem;
-  background: #f8fafc;
-  border-bottom: 1px solid var(--border);
-}
 .zcms-drawer {
   background: var(--card);
   border: 1px solid var(--border);
@@ -576,7 +567,6 @@ label, input, textarea, select, .zcms-card, .zcms-block-card { min-width: 0; max
 
 @media (max-width: 720px) {
   .zcms-topbar { padding: 0 0.75rem; }
-  .zcms-subnav-bar { padding: 0.45rem 0.75rem; }
   .zcms-meta-grid, .zcms-theme-grid { grid-template-columns: 1fr; }
   .zcms-span-2, .zcms-span-3 { grid-column: span 1; }
   .zcms-row-between { flex-wrap: wrap; }
