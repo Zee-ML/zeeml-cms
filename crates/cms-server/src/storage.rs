@@ -1,8 +1,8 @@
 use crate::crypto::{hash_password, random_hex, sha256_hex, verify_password};
 use crate::guardrails::{constant_time_eq, is_ssrf_safe_ip};
 use crate::media::{
-    detect_image_dimensions, is_allowed_image_mime, mime_to_ext, sanitize_media_id,
-    verify_image_magic_bytes,
+    classify_media_kind, detect_image_dimensions, is_allowed_media_mime, max_bytes_for_mime,
+    mime_to_ext, sanitize_media_id, verify_media_magic_bytes,
 };
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
     validate_component_schema, validate_entry, validate_schema, Block, ComponentSchema,
-    ContentEntry, ContentTypeSchema, EntryStatus, SeoMeta, SiteIntegrations, SiteLayout,
-    StarterTemplate, ThemeTokens,
+    ContentEntry, ContentTypeSchema, CustomThemeShell, EntryStatus, SeoMeta, SiteIntegrations,
+    SiteLayout, StarterTemplate, ThemeTokens,
 };
 
 const ENTRIES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("entries");
@@ -73,6 +73,8 @@ pub struct MediaAsset {
     pub id: String,
     pub filename: String,
     pub mime: String,
+    #[serde(default = "default_media_kind")]
+    pub media_kind: String,
     pub width: u32,
     pub height: u32,
     pub alt: String,
@@ -83,6 +85,10 @@ pub struct MediaAsset {
     pub bytes_len: usize,
     pub url: String,
     pub created_at_epoch_sec: u64,
+}
+
+fn default_media_kind() -> String {
+    "image".to_string()
 }
 
 fn default_media_folder() -> String {
@@ -542,6 +548,38 @@ impl CmsStorage {
             let mut table = w.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
             table
                 .insert("theme", serialized.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_custom_theme_shell(&self) -> Result<CustomThemeShell, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+        if let Some(val) = table.get("custom_theme_shell").map_err(|e| e.to_string())? {
+            serde_json::from_str(val.value()).map_err(|e| e.to_string())
+        } else {
+            Ok(CustomThemeShell::default())
+        }
+    }
+
+    pub fn set_custom_theme_shell(&self, shell: &CustomThemeShell) -> Result<(), String> {
+        let lower_h = shell.custom_header_html.to_ascii_lowercase();
+        let lower_f = shell.custom_footer_html.to_ascii_lowercase();
+        if lower_h.contains("<script")
+            || lower_f.contains("<script")
+            || lower_h.contains("javascript:")
+            || lower_f.contains("javascript:")
+        {
+            return Err("Custom HTML shell cannot contain <script> or javascript: URLs".to_string());
+        }
+        let serialized = serde_json::to_string(shell).map_err(|e| e.to_string())?;
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(SETTINGS_TABLE).map_err(|e| e.to_string())?;
+            table
+                .insert("custom_theme_shell", serialized.as_str())
                 .map_err(|e| e.to_string())?;
         }
         w.commit().map_err(|e| e.to_string())?;
@@ -1858,19 +1896,28 @@ impl CmsStorage {
         folder: &str,
         bytes: &[u8],
     ) -> Result<MediaAsset, String> {
-        if !is_allowed_image_mime(mime) {
-            return Err("Only image/png, image/jpeg, image/webp, and image/gif are allowed".to_string());
+        if !is_allowed_media_mime(mime) {
+            return Err("Allowed formats: PNG, JPEG, WebP, GIF, MP4, WebM, MP3, WAV, OGG, and PDF".to_string());
         }
-        if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
-            return Err("Media file must be between 1 byte and 5 MB".to_string());
+        let max_len = max_bytes_for_mime(mime);
+        if bytes.is_empty() || bytes.len() > max_len {
+            return Err(format!(
+                "Media file must be between 1 byte and {} MB",
+                max_len / (1024 * 1024)
+            ));
         }
-        if !verify_image_magic_bytes(mime, bytes) {
-            return Err("File content does not match declared image MIME type".to_string());
+        if !verify_media_magic_bytes(mime, bytes) {
+            return Err("File content does not match declared MIME type".to_string());
         }
         let ext = mime_to_ext(mime).ok_or_else(|| "Unsupported MIME".to_string())?;
-        let (width, height) = detect_image_dimensions(bytes)
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .ok_or_else(|| "Could not parse valid image dimensions from header".to_string())?;
+        let media_kind = classify_media_kind(mime).to_string();
+        let (width, height) = if media_kind == "image" {
+            detect_image_dimensions(bytes)
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .ok_or_else(|| "Could not parse valid image dimensions from header".to_string())?
+        } else {
+            (0, 0)
+        };
         let ts = now_epoch_sec();
         let raw_id = format!("m_{}_{}.{}", ts, bytes.len(), ext);
         let id = sanitize_media_id(&raw_id).ok_or_else(|| "Invalid media id".to_string())?;
@@ -1881,6 +1928,7 @@ impl CmsStorage {
             id: id.clone(),
             filename: filename.trim().to_string(),
             mime: mime.trim().to_ascii_lowercase(),
+            media_kind,
             width,
             height,
             alt: alt.trim().to_string(),
@@ -1957,18 +2005,27 @@ impl CmsStorage {
         let Some(clean) = sanitize_media_id(id) else {
             return Ok(None);
         };
-        if !is_allowed_image_mime(mime) {
-            return Err("Only image/png, image/jpeg, image/webp, and image/gif are allowed".to_string());
+        if !is_allowed_media_mime(mime) {
+            return Err("Allowed formats: PNG, JPEG, WebP, GIF, MP4, WebM, MP3, WAV, OGG, and PDF".to_string());
         }
-        if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
-            return Err("Media file must be between 1 byte and 5 MB".to_string());
+        let max_len = max_bytes_for_mime(mime);
+        if bytes.is_empty() || bytes.len() > max_len {
+            return Err(format!(
+                "Media file must be between 1 byte and {} MB",
+                max_len / (1024 * 1024)
+            ));
         }
-        if !verify_image_magic_bytes(mime, bytes) {
-            return Err("File content does not match declared image MIME type".to_string());
+        if !verify_media_magic_bytes(mime, bytes) {
+            return Err("File content does not match declared MIME type".to_string());
         }
-        let (width, height) = detect_image_dimensions(bytes)
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .ok_or_else(|| "Could not parse valid image dimensions from header".to_string())?;
+        let media_kind = classify_media_kind(mime).to_string();
+        let (width, height) = if media_kind == "image" {
+            detect_image_dimensions(bytes)
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .ok_or_else(|| "Could not parse valid image dimensions from header".to_string())?
+        } else {
+            (0, 0)
+        };
 
         let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
         let updated;

@@ -1,20 +1,62 @@
 /// Pure-Rust media helpers: Base64 decoder, safe MIME allowlist, and PNG/GIF/WebP/JPEG header dimension extraction.
 
-pub fn is_allowed_image_mime(mime: &str) -> bool {
+pub fn is_allowed_media_mime(mime: &str) -> bool {
     matches!(
         mime.trim().to_ascii_lowercase().as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "video/mp4"
+            | "video/webm"
+            | "audio/mpeg"
+            | "audio/mp3"
+            | "audio/wav"
+            | "audio/x-wav"
+            | "audio/ogg"
+            | "application/pdf"
     )
 }
 
+pub fn classify_media_kind(mime: &str) -> &'static str {
+    let m = mime.trim().to_ascii_lowercase();
+    if m.starts_with("video/") {
+        "video"
+    } else if m.starts_with("audio/") {
+        "audio"
+    } else if m == "application/pdf" {
+        "document"
+    } else {
+        "image"
+    }
+}
+
+pub fn max_bytes_for_mime(mime: &str) -> usize {
+    match classify_media_kind(mime) {
+        "video" => 50 * 1024 * 1024,
+        "audio" => 25 * 1024 * 1024,
+        "document" => 20 * 1024 * 1024,
+        _ => 5 * 1024 * 1024,
+    }
+}
+
 /// Verifies that raw file bytes actually start with the expected magic signature for `mime`
-/// (blocks HTML/SVG/JS polyglots disguised as image uploads).
-pub fn verify_image_magic_bytes(mime: &str, bytes: &[u8]) -> bool {
+/// (blocks HTML/SVG/JS polyglots disguised as media uploads).
+pub fn verify_media_magic_bytes(mime: &str, bytes: &[u8]) -> bool {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/png" => bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n",
         "image/jpeg" => bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
         "image/gif" => bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a"),
         "image/webp" => bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "video/mp4" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+        "video/webm" => bytes.len() >= 4 && &bytes[0..4] == b"\x1a\x45\xdf\xa3",
+        "audio/mpeg" | "audio/mp3" => {
+            (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+                || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        }
+        "audio/wav" | "audio/x-wav" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "audio/ogg" => bytes.len() >= 4 && &bytes[0..4] == b"OggS",
+        "application/pdf" => bytes.len() >= 5 && &bytes[0..5] == b"%PDF-",
         _ => false,
     }
 }
@@ -25,6 +67,12 @@ pub fn mime_to_ext(mime: &str) -> Option<&'static str> {
         "image/jpeg" => Some("jpg"),
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/ogg" => Some("ogg"),
+        "application/pdf" => Some("pdf"),
         _ => None,
     }
 }
@@ -151,9 +199,14 @@ mod tests {
         png.extend_from_slice(&1200u32.to_be_bytes());
         png.extend_from_slice(&628u32.to_be_bytes());
         assert_eq!(detect_image_dimensions(&png), Some((1200, 628)));
-        assert!(verify_image_magic_bytes("image/png", &png));
-        assert!(!verify_image_magic_bytes("image/png", b"<html><script>alert(1)</script></html>"));
-        assert!(!verify_image_magic_bytes("image/jpeg", &png));
+        assert!(verify_media_magic_bytes("image/png", &png));
+        assert!(!verify_media_magic_bytes("image/png", b"<html><script>alert(1)</script></html>"));
+        assert!(!verify_media_magic_bytes("image/jpeg", &png));
+        assert!(verify_media_magic_bytes("video/mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"));
+        assert!(verify_media_magic_bytes("audio/mpeg", b"ID3\x03\x00\x00"));
+        assert!(verify_media_magic_bytes("application/pdf", b"%PDF-1.7\n"));
+        assert_eq!(classify_media_kind("video/mp4"), "video");
+        assert_eq!(classify_media_kind("application/pdf"), "document");
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
         assert!(sanitize_media_id("../evil.png").is_none());
         assert_eq!(sanitize_media_id("hero_01.png").as_deref(), Some("hero_01.png"));

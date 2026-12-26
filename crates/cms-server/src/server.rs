@@ -18,11 +18,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
     analyze_site_health_with_layout, audit_entry, find_starter_template, list_starter_templates,
-    render_document_html_full, render_document_html_with_context, render_entry_markdown,
+    render_document_html_with_context, render_document_html_with_shell, render_entry_markdown,
     render_llms_txt, render_rss_xml, render_sitemap_xml, strip_private_fields, validate_entry,
     validate_entry_against_schema_with_components, validate_integrations, validate_site_layout,
-    ComponentSchema, ContentEntry, ContentTypeSchema, EntryStatus, RedirectInfo, SiteIntegrations,
-    SiteLayout, StarterTemplate, ThemeTokens,
+    ComponentSchema, ContentEntry, ContentTypeSchema, CustomThemeShell, EntryStatus, RedirectInfo,
+    SiteIntegrations, SiteLayout, StarterTemplate, ThemeTokens,
 };
 
 const EMBED_ADMIN_HTML: &str = include_str!("../../../admin_ui/index.html");
@@ -516,6 +516,7 @@ pub(crate) fn handle_connection(
     let mut content_length: usize = 0;
     let mut user_agent = String::new();
     let mut if_none_match = String::new();
+    let mut range_header: Option<String> = None;
     let mut auth_header: Option<String> = None;
     let mut cookie_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
@@ -541,7 +542,10 @@ pub(crate) fn handle_connection(
         if let Some((k, v)) = trimmed.split_once(':') {
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(0).min(8 * 1024 * 1024);
+                let cap = if path.starts_with("/api/v1/media") { 32 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+                content_length = val.parse::<usize>().unwrap_or(0).min(cap);
+            } else if k.eq_ignore_ascii_case("range") {
+                range_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("user-agent") {
                 user_agent = val.to_string();
             } else if k.eq_ignore_ascii_case("if-none-match") {
@@ -589,19 +593,45 @@ pub(crate) fn handle_connection(
         return write_text(&mut stream, 404, "text/plain; charset=utf-8", "Wasm module not built", true, None);
     }
 
-    // 2. Public Media serving (/media/<id>)
+    // 2. Public Media serving (/media/<id>) with HTTP 206 Partial Content Range streaming for video/audio
     if method == "GET" && path.starts_with("/media/") {
         let id = path.trim_start_matches("/media/");
         return match storage.read_media_bytes(id) {
-            Ok(Some((asset, bytes))) => write_bytes(
-                &mut stream,
-                200,
-                &asset.mime,
-                &bytes,
-                false,
-                Some("public, max-age=31536000, immutable"),
-                Some(&fnv1a_etag(&bytes)),
-            ),
+            Ok(Some((asset, bytes))) => {
+                let total = bytes.len();
+                if let Some(ref rng) = range_header {
+                    if let Some(spec) = rng.trim().strip_prefix("bytes=") {
+                        if let Some((s_str, e_str)) = spec.split_once('-') {
+                            let start = s_str.trim().parse::<usize>().unwrap_or(0);
+                            let end = e_str
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .map(|e| e.min(total.saturating_sub(1)))
+                                .unwrap_or_else(|| total.saturating_sub(1));
+                            if start <= end && start < total {
+                                let slice = &bytes[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                                    asset.mime,
+                                    slice.len()
+                                );
+                                stream.write_all(hdr.as_bytes())?;
+                                stream.write_all(slice)?;
+                                return stream.flush();
+                            }
+                        }
+                    }
+                }
+                let etag = fnv1a_etag(&bytes);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nETag: {etag}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                    asset.mime
+                );
+                stream.write_all(hdr.as_bytes())?;
+                stream.write_all(&bytes)?;
+                stream.flush()
+            }
             _ => write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Media Not Found", true, None),
         };
     }
@@ -778,8 +808,9 @@ pub(crate) fn handle_connection(
                 let theme = storage.get_theme().unwrap_or_default();
                 let layout = storage.get_site_layout().unwrap_or_default();
                 let integrations = storage.get_integrations().unwrap_or_default();
+                let shell = storage.get_custom_theme_shell().unwrap_or_default();
                 let all_entries = storage.list_entries().unwrap_or_default();
-                let html = render_document_html_full(
+                let html = render_document_html_with_shell(
                     &cfg.site_url,
                     &cfg.site_name,
                     &entry,
@@ -787,6 +818,7 @@ pub(crate) fn handle_connection(
                     &layout,
                     &integrations,
                     &all_entries,
+                    &shell,
                 );
                 write_cached_text(&mut stream, "text/html; charset=utf-8", &html, &if_none_match, false)
             }
@@ -1689,6 +1721,20 @@ fn handle_api(
                 Err(e) => write_text(stream, 500, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             },
             Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid theme JSON: {e}") }).to_string(), true, None),
+        },
+        ("GET", "/api/v1/theme/shell") => {
+            let shell = storage.get_custom_theme_shell().unwrap_or_default();
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "shell": shell }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/theme/shell") => match serde_json::from_slice::<CustomThemeShell>(body) {
+            Ok(shell) => match storage.set_custom_theme_shell(&shell) {
+                Ok(_) => {
+                    log_audit(&storage, identity, "theme_shell.update", "custom_theme_shell", &format!("enabled={}", shell.enabled));
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "shell": shell }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid theme shell JSON: {e}") }).to_string(), true, None),
         },
         ("GET", "/api/v1/layout") => {
             let layout = storage.get_site_layout().unwrap_or_default();

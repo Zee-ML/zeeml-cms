@@ -81,6 +81,48 @@ pub enum Block {
         #[serde(default)]
         duration_sec: Option<u32>,
     },
+    VideoEmbed {
+        title: String,
+        src: String,
+        #[serde(default)]
+        poster: Option<String>,
+        #[serde(default)]
+        caption: String,
+    },
+    ImageGallery {
+        heading: String,
+        #[serde(default = "default_gallery_cols")]
+        columns: u8,
+        #[serde(default = "default_gallery_aspect")]
+        aspect: String,
+        items: Vec<GalleryImage>,
+    },
+    FileDownload {
+        title: String,
+        #[serde(default)]
+        description: String,
+        file_url: String,
+        #[serde(default)]
+        file_label: String,
+        #[serde(default)]
+        file_size_label: String,
+    },
+}
+
+fn default_gallery_cols() -> u8 {
+    3
+}
+fn default_gallery_aspect() -> String {
+    "4:3".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GalleryImage {
+    pub src: String,
+    pub alt: String,
+    #[serde(default)]
+    pub caption: String,
 }
 
 fn default_heading_level() -> u8 {
@@ -368,6 +410,28 @@ pub fn validate_entry(entry: &ContentEntry) -> Result<(), Vec<String>> {
                 }
                 if *width == 0 || *height == 0 {
                     errors.push(format!("block[{idx}]: media figure requires explicit width and height > 0"));
+                }
+            }
+            Block::VideoEmbed { src, poster, .. } => {
+                if !is_safe_url(src) {
+                    errors.push(format!("block[{idx}]: unsafe video src '{src}'"));
+                }
+                if let Some(ref p) = poster {
+                    if !p.trim().is_empty() && !is_safe_url(p) {
+                        errors.push(format!("block[{idx}]: unsafe video poster '{p}'"));
+                    }
+                }
+            }
+            Block::ImageGallery { items, .. } => {
+                for (gi, img) in items.iter().enumerate() {
+                    if !is_safe_url(&img.src) {
+                        errors.push(format!("block[{idx}].items[{gi}]: unsafe gallery image src '{}'", img.src));
+                    }
+                }
+            }
+            Block::FileDownload { file_url, .. } => {
+                if !is_safe_url(file_url) {
+                    errors.push(format!("block[{idx}]: unsafe file_url '{file_url}'"));
                 }
             }
             Block::AudioEmbed { audio_url: Some(url), .. } if !is_safe_url(url) => {

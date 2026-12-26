@@ -1,6 +1,6 @@
 use crate::blocks::{is_safe_url, Block, ContentEntry, EntryStatus, SiteLayout};
 use crate::integrations::{render_integrations_body_start, render_integrations_head, SiteIntegrations};
-use crate::theme::{compile_theme_css, ThemeTokens};
+use crate::theme::{compile_theme_css, render_font_pairing_head, CustomThemeShell, ThemeTokens};
 use serde_json::{json, Value};
 
 pub fn escape_html(input: &str) -> String {
@@ -430,9 +430,133 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                     ));
                 }
             }
+            Block::VideoEmbed { title, src, poster, caption } => {
+                html.push_str("<section class=\"zcms-section\">");
+                if !title.trim().is_empty() {
+                    html.push_str(&format!("<h2>{}</h2>", escape_html(title)));
+                }
+                if let Some(embed_url) = to_privacy_video_embed_url(src) {
+                    html.push_str(&format!(
+                        "<figure class=\"zcms-video\"><div class=\"zcms-video-ratio\"><iframe src=\"{}\" title=\"{}\" loading=\"lazy\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture\" allowfullscreen></iframe></div>",
+                        escape_html(&embed_url),
+                        escape_html(title)
+                    ));
+                } else if is_safe_url(src) {
+                    let poster_attr = poster
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty() && is_safe_url(p))
+                        .map(|p| format!(" poster=\"{}\"", escape_html(p)))
+                        .unwrap_or_default();
+                    html.push_str(&format!(
+                        "<figure class=\"zcms-video\"><video controls preload=\"metadata\" src=\"{}\"{poster_attr}></video>",
+                        escape_html(src)
+                    ));
+                } else {
+                    html.push_str("<figure class=\"zcms-video\">");
+                }
+                if !caption.trim().is_empty() {
+                    html.push_str(&format!("<figcaption>{}</figcaption>", escape_html(caption)));
+                }
+                html.push_str("</figure></section>");
+            }
+            Block::ImageGallery { heading, columns, aspect, items } => {
+                let cols = (*columns).clamp(2, 4);
+                let aspect_cls = match aspect.as_str() {
+                    "16:9" => " zcms-aspect-16x9",
+                    "1:1" => " zcms-aspect-1x1",
+                    "auto" => "",
+                    _ => " zcms-aspect-4x3",
+                };
+                html.push_str("<section class=\"zcms-section\">");
+                if !heading.trim().is_empty() {
+                    html.push_str(&format!("<h2>{}</h2>", escape_html(heading)));
+                }
+                html.push_str(&format!("<div class=\"zcms-gallery zcms-cols-{cols}{aspect_cls}\">"));
+                for img in items {
+                    if is_safe_url(&img.src) {
+                        html.push_str(&format!(
+                            "<figure class=\"zcms-gallery-item\"><a href=\"{}\" target=\"_blank\" rel=\"noopener\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></a>{}</figure>",
+                            escape_html(&img.src),
+                            escape_html(&img.src),
+                            escape_html(&img.alt),
+                            if img.caption.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!("<figcaption>{}</figcaption>", escape_html(&img.caption))
+                            }
+                        ));
+                    }
+                }
+                html.push_str("</div></section>");
+            }
+            Block::FileDownload { title, description, file_url, file_label, file_size_label } => {
+                if is_safe_url(file_url) {
+                    let badge = if file_label.trim().is_empty() { "FILE" } else { file_label.trim() };
+                    let size_html = if file_size_label.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" <span class=\"zcms-meta-line\">{}</span>", escape_html(file_size_label))
+                    };
+                    html.push_str(&format!(
+                        "<section class=\"zcms-section\"><div class=\"zcms-card zcms-file-card\"><div><span class=\"zcms-pill\">{}</span>{size_html}<h3>{}</h3><p>{}</p></div><a class=\"zcms-btn\" href=\"{}\" download>Download</a></div></section>",
+                        escape_html(badge),
+                        escape_html(title),
+                        render_inline_markdown(description),
+                        escape_html(file_url)
+                    ));
+                }
+            }
         }
     }
     html
+}
+
+/// Converts YouTube or Vimeo links to strict allowlisted privacy-enhanced embed URLs.
+fn to_privacy_video_embed_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("https://youtu.be/").or_else(|| t.strip_prefix("http://youtu.be/")) {
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        if !id.is_empty() {
+            return Some(format!("https://www.youtube-nocookie.com/embed/{id}"));
+        }
+    }
+    if t.contains("youtube.com/watch") {
+        if let Some((_, q)) = t.split_once("v=") {
+            let id: String = q.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if !id.is_empty() {
+                return Some(format!("https://www.youtube-nocookie.com/embed/{id}"));
+            }
+        }
+    }
+    if t.contains("youtube-nocookie.com/embed/") {
+        if let Some((_, rest)) = t.split_once("/embed/") {
+            let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if !id.is_empty() {
+                return Some(format!("https://www.youtube-nocookie.com/embed/{id}"));
+            }
+        }
+    }
+    if let Some((_, rest)) = t.split_once("vimeo.com/") {
+        let id: String = rest.trim_start_matches("video/").chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !id.is_empty() {
+            return Some(format!("https://player.vimeo.com/video/{id}"));
+        }
+    }
+    None
+}
+
+fn sanitize_custom_shell_html(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("<script")
+        || lower.contains("javascript:")
+        || lower.contains("onerror=")
+        || lower.contains("onload=")
+        || lower.contains("onclick=")
+        || lower.contains("<iframe")
+    {
+        return String::new();
+    }
+    raw.to_string()
 }
 
 fn render_site_header(layout: &SiteLayout) -> String {
@@ -516,6 +640,29 @@ pub fn render_document_html_full(
     integrations: &SiteIntegrations,
     all_entries: &[ContentEntry],
 ) -> String {
+    render_document_html_with_shell(
+        site_url,
+        site_name,
+        entry,
+        theme,
+        layout,
+        integrations,
+        all_entries,
+        &CustomThemeShell::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_document_html_with_shell(
+    site_url: &str,
+    site_name: &str,
+    entry: &ContentEntry,
+    theme: &ThemeTokens,
+    layout: &SiteLayout,
+    integrations: &SiteIntegrations,
+    all_entries: &[ContentEntry],
+    shell: &CustomThemeShell,
+) -> String {
     let base = site_url.trim_end_matches('/');
     let canonical = format!("{}{}", base, entry.seo.canonical_path);
     let robots = entry.seo.robots.as_deref().unwrap_or("index, follow");
@@ -523,8 +670,22 @@ pub fn render_document_html_full(
     let json_ld_str = serde_json::to_string(&json_ld).unwrap_or_else(|_| "{}".to_string());
     let theme_css = compile_theme_css(theme);
     let body = render_blocks_html_with_entries(&entry.blocks, all_entries);
-    let header_html = render_site_header(layout);
-    let footer_html = render_site_footer(layout);
+    let default_header = render_site_header(layout);
+    let default_footer = render_site_footer(layout);
+    let header_html = if shell.enabled && !shell.custom_header_html.trim().is_empty() {
+        sanitize_custom_shell_html(&shell.custom_header_html)
+            .replace("{{site_name}}", &escape_html(site_name))
+            .replace("{{title}}", &escape_html(&entry.seo.title))
+    } else {
+        default_header
+    };
+    let footer_html = if shell.enabled && !shell.custom_footer_html.trim().is_empty() {
+        sanitize_custom_shell_html(&shell.custom_footer_html)
+            .replace("{{site_name}}", &escape_html(site_name))
+            .replace("{{title}}", &escape_html(&entry.seo.title))
+    } else {
+        default_footer
+    };
 
     let mut extra_head = String::new();
     if let Some(ref og) = entry.seo.og_image {
@@ -562,7 +723,12 @@ pub fn render_document_html_full(
         }
     }
 
-    let safe_custom_css = sanitize_custom_css_defense_in_depth(&layout.custom_css);
+    let mut safe_custom_css = sanitize_custom_css_defense_in_depth(&layout.custom_css);
+    if shell.enabled && !shell.custom_css.trim().is_empty() {
+        safe_custom_css.push('\n');
+        safe_custom_css.push_str(&sanitize_custom_css_defense_in_depth(&shell.custom_css));
+    }
+    extra_head.push_str(&render_font_pairing_head(theme));
     let page_lang = if entry.locale.trim().is_empty() {
         "en"
     } else {
@@ -602,7 +768,7 @@ pub fn render_document_html_full(
     let body_start = render_integrations_body_start(integrations);
 
     format!(
-        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<meta name=\"robots\" content=\"{}\">\n<link rel=\"canonical\" href=\"{}\">\n<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n<meta property=\"og:url\" content=\"{}\">\n{}<script type=\"application/ld+json\">{}</script>\n<style>\n{}*{{box-sizing:border-box}}body{{margin:0;background:var(--zcms-bg);color:var(--zcms-text);font-family:var(--zcms-font-sans);line-height:1.65}}img{{max-width:100%;height:auto}}a{{color:var(--zcms-accent)}}.zcms-site-header,.zcms-site-footer{{background:var(--zcms-card);border-bottom:1px solid var(--zcms-border)}}.zcms-site-footer{{border-bottom:none;border-top:1px solid var(--zcms-border);margin-top:3rem}}.zcms-site-header-inner,.zcms-site-footer-inner,main{{max-width:var(--zcms-max-w);margin:0 auto;padding:1rem 1.25rem}}.zcms-site-header-inner,.zcms-site-footer-inner{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-header-centered .zcms-site-header-inner{{flex-direction:column;text-align:center}}.zcms-site-brand{{display:inline-flex;align-items:center;gap:.5rem;font-weight:700;text-decoration:none;color:var(--zcms-text)}}.zcms-site-nav{{display:flex;gap:1rem;flex-wrap:wrap}}.zcms-site-nav a{{text-decoration:none;color:var(--zcms-muted);font-weight:600}}main{{padding:2rem 1.25rem}}h1,h2,h3{{font-family:var(--zcms-font-heading)}}.zcms-hero-center{{text-align:center}}.zcms-hero-split{{display:grid;grid-template-columns:1.2fr 1fr;gap:1.5rem;align-items:center}}.zcms-btn{{display:inline-block;padding:.65rem 1.1rem;background:var(--zcms-accent);color:#fff;text-decoration:none;border-radius:var(--zcms-radius);font-weight:600}}.zcms-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}}.zcms-cols-2{{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}}.zcms-card{{background:var(--zcms-card);border:1px solid var(--zcms-border);border-radius:var(--zcms-radius);padding:1.1rem}}.zcms-card-featured{{border:2px solid var(--zcms-accent)}}.zcms-pill{{display:inline-block;font-size:.75rem;font-weight:700;padding:.2rem .55rem;border-radius:999px;background:#e0e7ff;color:var(--zcms-accent)}}.zcms-price strong{{font-size:1.6rem}}.zcms-list-plain{{list-style:none;padding:0;margin:.75rem 0 1rem;display:grid;gap:.35rem}}.zcms-table-wrap{{overflow-x:auto}}.zcms-table{{width:100%;border-collapse:collapse}}.zcms-table th,.zcms-table td{{border:1px solid var(--zcms-border);padding:.55rem;text-align:left}}.zcms-code{{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:var(--zcms-radius);overflow-x:auto}}.zcms-callout{{padding:1rem;border-radius:var(--zcms-radius);border-left:4px solid var(--zcms-accent);background:var(--zcms-card);margin:1rem 0}}.zcms-callout-tip{{border-left-color:#15803d}}.zcms-callout-warning{{border-left-color:#b45309}}.zcms-quote{{border-left:3px solid var(--zcms-border);margin:1rem 0;padding:.25rem 1rem;color:var(--zcms-muted)}}@media(max-width:720px){{.zcms-hero-split{{grid-template-columns:1fr}}}}\n{}\n</style>\n</head>\n<body>\n{}{}\n<main>{}</main>\n{}\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<meta name=\"robots\" content=\"{}\">\n<link rel=\"canonical\" href=\"{}\">\n<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n<meta property=\"og:url\" content=\"{}\">\n{}<script type=\"application/ld+json\">{}</script>\n<style>\n{}*{{box-sizing:border-box}}body{{margin:0;background:var(--zcms-bg);color:var(--zcms-text);font-family:var(--zcms-font-sans);font-size:var(--zcms-base-size,16px);line-height:1.68}}img,video{{max-width:100%;height:auto}}a{{color:var(--zcms-accent)}}.zcms-site-header,.zcms-site-footer{{background:var(--zcms-card);border-bottom:1px solid var(--zcms-border)}}.zcms-site-footer{{border-bottom:none;border-top:1px solid var(--zcms-border);margin-top:3rem}}.zcms-site-header-inner,.zcms-site-footer-inner,main{{max-width:var(--zcms-max-w);margin:0 auto;padding:1rem 1.25rem}}.zcms-site-header-inner,.zcms-site-footer-inner{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-header-centered .zcms-site-header-inner{{flex-direction:column;text-align:center}}.zcms-site-brand{{display:inline-flex;align-items:center;gap:.5rem;font-weight:700;text-decoration:none;color:var(--zcms-text)}}.zcms-site-nav{{display:flex;gap:1rem;flex-wrap:wrap}}.zcms-site-nav a{{text-decoration:none;color:var(--zcms-muted);font-weight:600}}main{{padding:var(--zcms-sec-pad,2.25rem) 1.25rem}}.zcms-section{{margin-bottom:var(--zcms-sec-pad,2.25rem)}}h1,h2,h3{{font-family:var(--zcms-font-heading);font-weight:var(--zcms-h-weight,700);line-height:1.25}}.zcms-hero-center{{text-align:center}}.zcms-hero-split{{display:grid;grid-template-columns:1.2fr 1fr;gap:1.5rem;align-items:center}}.zcms-btn{{display:inline-block;padding:.65rem 1.15rem;text-decoration:none;border-radius:var(--zcms-btn-radius,var(--zcms-radius));font-weight:600}}.zcms-grid,.zcms-gallery{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}}.zcms-cols-2{{grid-template-columns:repeat(2,minmax(0,1fr))}}.zcms-cols-3{{grid-template-columns:repeat(3,minmax(0,1fr))}}.zcms-cols-4{{grid-template-columns:repeat(4,minmax(0,1fr))}}.zcms-card{{background:var(--zcms-card);border-radius:var(--zcms-radius);padding:1.15rem}}.zcms-card-featured{{border:2px solid var(--zcms-accent)}}.zcms-pill{{display:inline-block;font-size:.75rem;font-weight:700;padding:.2rem .55rem;border-radius:999px;background:#e0e7ff;color:var(--zcms-accent)}}.zcms-price strong{{font-size:1.6rem}}.zcms-list-plain{{list-style:none;padding:0;margin:.75rem 0 1rem;display:grid;gap:.35rem}}.zcms-table-wrap{{overflow-x:auto}}.zcms-table{{width:100%;border-collapse:collapse}}.zcms-table th,.zcms-table td{{border:1px solid var(--zcms-border);padding:.55rem;text-align:left}}.zcms-code{{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:var(--zcms-radius);overflow-x:auto}}.zcms-callout{{padding:1rem;border-radius:var(--zcms-radius);border-left:4px solid var(--zcms-accent);background:var(--zcms-card);margin:1rem 0}}.zcms-callout-tip{{border-left-color:#15803d}}.zcms-callout-warning{{border-left-color:#b45309}}.zcms-quote{{border-left:3px solid var(--zcms-border);margin:1rem 0;padding:.25rem 1rem;color:var(--zcms-muted)}}.zcms-video{{margin:0}}.zcms-video video,.zcms-video iframe{{width:100%;border-radius:var(--zcms-radius);border:none;display:block}}.zcms-video-ratio{{position:relative;padding-top:56.25%}}.zcms-video-ratio iframe{{position:absolute;inset:0;width:100%;height:100%}}.zcms-gallery-item{{margin:0}}.zcms-gallery-item img{{width:100%;object-fit:cover;border-radius:var(--zcms-radius);display:block}}.zcms-aspect-16x9 img{{aspect-ratio:16/9}}.zcms-aspect-4x3 img{{aspect-ratio:4/3}}.zcms-aspect-1x1 img{{aspect-ratio:1/1}}.zcms-file-card{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}@media(max-width:720px){{.zcms-hero-split,.zcms-cols-2,.zcms-cols-3,.zcms-cols-4{{grid-template-columns:1fr}}}}\n{}\n</style>\n</head>\n<body>\n{}{}\n<main>{}</main>\n{}\n</body>\n</html>\n",
         escape_html(page_lang),
         escape_html(&entry.seo.title),
         escape_html(&entry.seo.description),
@@ -699,6 +865,19 @@ pub fn render_entry_markdown(entry: &ContentEntry) -> String {
                 md.push_str(&format!("> Audio: [{title}]({url})\n\n"));
             }
             Block::AudioEmbed { .. } => {}
+            Block::VideoEmbed { title, src, caption, .. } => {
+                md.push_str(&format!("## {title}\n\n[Video]({src})\n\n{caption}\n\n"));
+            }
+            Block::ImageGallery { heading, items, .. } => {
+                md.push_str(&format!("## {heading}\n\n"));
+                for img in items {
+                    md.push_str(&format!("![{}]({})\n", img.alt, img.src));
+                }
+                md.push('\n');
+            }
+            Block::FileDownload { title, description, file_url, .. } => {
+                md.push_str(&format!("## {title}\n\n{description}\n\n[Download File]({file_url})\n\n"));
+            }
         }
     }
     md

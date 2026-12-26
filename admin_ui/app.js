@@ -65,6 +65,7 @@ const state = {
   auditLogs: [],
   transferTokens: [],
   branding: { app_title: 'ZeeML CMS', menu_logo_url: null, auth_logo_url: null },
+  themeShell: { enabled: false, custom_header_html: '', custom_footer_html: '', custom_css: '' },
   schemaFieldsDraft: [{ name: 'sku', label: 'SKU', field_type: 'uid', required: true, unique: true, private: false, enum_options: [], relation_collection: '', relation_many: false, component_id: '', allowed_components: [], condition: null }],
   cmSelected: new Set(),
   cmPage: 1,
@@ -347,6 +348,12 @@ function defaultBlock(type) {
       return { type: 'cta_banner', heading: 'Ready to publish?', body: 'Ship fast pages.', button_label: 'Get Started', button_href: '/' };
     case 'audio_embed':
       return { type: 'audio_embed', title: 'Audio Edition', audio_url: null, duration_sec: null };
+    case 'video_embed':
+      return { type: 'video_embed', title: 'Product Walkthrough', src: '', poster: null, caption: 'Watch the 2-minute demo.' };
+    case 'image_gallery':
+      return { type: 'image_gallery', heading: 'Gallery', columns: 3, aspect: '4:3', items: [{ src: state.media?.find((m) => (m.media_kind || 'image') === 'image')?.url || '', alt: 'Gallery image', caption: '' }] };
+    case 'file_download':
+      return { type: 'file_download', title: 'Download Full Guide (PDF)', description: 'Grab the printable PDF reference.', file_url: state.media?.find((m) => m.media_kind === 'document')?.url || '', file_label: 'PDF', file_size_label: '1.2 MB' };
     default:
       return { type: 'rich_text', heading: 'Section', heading_level: 2, paragraphs: [''] };
   }
@@ -1116,6 +1123,34 @@ function renderBlockFieldsHtml(b) {
         <label style="grid-column:span 2">Button Link <input data-k="button_href" value="${escapeAttr(b.button_href)}"></label>
       </div>`;
   }
+  if (b.type === 'video_embed') {
+    return `
+      <label>Section Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
+      <label>Video URL (MP4/WebM from Media Library, or YouTube/Vimeo link) <input data-k="src" value="${escapeAttr(b.src)}" placeholder="/media/demo.mp4 or https://youtu.be/..."></label>
+      <label>Poster Image URL (optional, for MP4/WebM) <input data-k="poster" value="${escapeAttr(b.poster || '')}"></label>
+      <label>Caption <input data-k="caption" value="${escapeAttr(b.caption || '')}"></label>`;
+  }
+  if (b.type === 'image_gallery') {
+    return `
+      <div class="zcms-meta-grid">
+        <label>Heading <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
+        <label>Columns <select data-k="columns"><option value="2" ${b.columns == 2 ? 'selected' : ''}>2 Columns</option><option value="3" ${b.columns != 2 && b.columns != 4 ? 'selected' : ''}>3 Columns</option><option value="4" ${b.columns == 4 ? 'selected' : ''}>4 Columns</option></select></label>
+        <label>Shape <select data-k="aspect"><option value="4:3" ${b.aspect === '4:3' ? 'selected' : ''}>4:3</option><option value="16:9" ${b.aspect === '16:9' ? 'selected' : ''}>16:9</option><option value="1:1" ${b.aspect === '1:1' ? 'selected' : ''}>1:1</option><option value="auto" ${b.aspect === 'auto' ? 'selected' : ''}>Auto</option></select></label>
+      </div>
+      <label>Images (one per line: <code>/media/img.png | Alt text | Optional caption</code>)
+        <textarea data-k="gallery_lines" rows="4">${escapeAttr((b.items || []).map((it) => `${it.src} | ${it.alt} | ${it.caption || ''}`).join('\n'))}</textarea>
+      </label>`;
+  }
+  if (b.type === 'file_download') {
+    return `
+      <label>Card Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
+      <label>Description <input data-k="description" value="${escapeAttr(b.description || '')}"></label>
+      <div class="zcms-meta-grid">
+        <label>File URL <input data-k="file_url" value="${escapeAttr(b.file_url)}" placeholder="/media/guide.pdf"></label>
+        <label>Badge Label <input data-k="file_label" value="${escapeAttr(b.file_label || 'PDF')}"></label>
+        <label>File Size <input data-k="file_size_label" value="${escapeAttr(b.file_size_label || '')}" placeholder="1.4 MB"></label>
+      </div>`;
+  }
   if (b.type === 'audio_embed') {
     return `
       <label>Audio Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
@@ -1230,6 +1265,11 @@ function renderBlocksEditor() {
           blk.paragraphs = inp.value.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
         } else if (key === 'headers') {
           blk.headers = inp.value.split('|').map((s) => s.trim()).filter(Boolean);
+        } else if (key === 'gallery_lines') {
+          block.items = inp.value.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+            const [src = '', alt = 'Image', caption = ''] = line.split('|').map((s) => s.trim());
+            return { src, alt, caption };
+          });
         } else if (key === 'width' || key === 'height' || key === 'columns' || key === 'heading_level' || key === 'max_items') {
           blk[key] = Number(inp.value) || 0;
         } else if (['cta_label', 'cta_href', 'image_src', 'image_alt', 'audio_url'].includes(key) && !inp.value.trim()) {
@@ -1417,15 +1457,41 @@ function renderTemplates() {
   });
 }
 
+function hexLuminance(hex) {
+  const c = (hex || '#ffffff').replace('#', '');
+  if (c.length !== 6) return 1;
+  const rgb = [0, 2, 4].map((i) => {
+    const v = parseInt(c.slice(i, i + 2), 16) / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function updateContrastBadge(fgHex, bgHex) {
+  const badge = $('t-contrast-badge');
+  if (!badge) return;
+  const l1 = hexLuminance(fgHex);
+  const l2 = hexLuminance(bgHex);
+  const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  const rounded = ratio.toFixed(1);
+  if (ratio >= 4.5) {
+    badge.textContent = `Contrast ${rounded}:1 (WCAG AA ✓)`;
+    badge.className = 'zcms-badge zcms-badge-ok';
+  } else {
+    badge.textContent = `Low Contrast ${rounded}:1 (< 4.5:1)`;
+    badge.className = 'zcms-badge zcms-badge-warn';
+  }
+}
+
 function renderThemeForm() {
   const t = state.theme;
   if (!t) return;
   renderVibeButtons('theme-vibes', t.name, (preset) => {
     const { id, label, ...tokens } = preset;
-    state.theme = { name: id, ...tokens };
+    state.theme = { ...state.theme, name: id, ...tokens };
     renderThemeForm();
     updatePreview();
-    showToast(`Previewing ${label} vibe — click Save Theme to persist`);
+    showToast(`Previewing ${label} — click Save Style to persist`);
   });
   $('t-harmony-color').value = t.accent || '#1e3a8a';
   $('t-name').value = t.name;
@@ -1434,11 +1500,27 @@ function renderThemeForm() {
   $('t-text').value = t.text_primary;
   $('t-muted').value = t.text_muted;
   $('t-accent').value = t.accent;
+  if ($('t-accent2')) $('t-accent2').value = t.accent_secondary || '#4f46e5';
   $('t-border').value = t.border;
   $('t-radius').value = t.radius_px;
   $('t-maxw').value = t.max_width_px;
   $('t-font-sans').value = t.font_sans;
   $('t-font-heading').value = t.font_heading;
+  if ($('t-font-pairing')) $('t-font-pairing').value = t.font_pairing || 'system-clean';
+  if ($('t-color-mode')) $('t-color-mode').value = t.color_mode || 'light';
+  if ($('t-type-scale')) $('t-type-scale').value = t.type_scale || 'balanced';
+  if ($('t-btn-style')) $('t-btn-style').value = t.button_style || 'solid';
+  if ($('t-card-style')) $('t-card-style').value = t.card_style || 'bordered';
+  if ($('t-sec-spacing')) $('t-sec-spacing').value = t.section_spacing || 'balanced';
+  if ($('t-h-weight')) $('t-h-weight').value = String(t.heading_weight || 700);
+  if ($('t-hero-grad')) $('t-hero-grad').checked = Boolean(t.hero_gradient);
+  updateContrastBadge(t.color_mode === 'dark' ? '#f8fafc' : t.text_primary, t.color_mode === 'dark' ? '#0b1120' : t.bg_surface);
+
+  const sh = state.themeShell || {};
+  if ($('sh-enabled')) $('sh-enabled').checked = Boolean(sh.enabled);
+  if ($('sh-header')) $('sh-header').value = sh.custom_header_html || '';
+  if ($('sh-footer')) $('sh-footer').value = sh.custom_footer_html || '';
+  if ($('sh-css')) $('sh-css').value = sh.custom_css || '';
 }
 
 function renderMedia() {
@@ -1449,9 +1531,12 @@ function renderMedia() {
     folderSel.innerHTML = '<option value="all">All Folders</option>' + folders.map((f) => `<option value="${escapeAttr(f)}" ${prev === f ? 'selected' : ''}>${escapeAttr(f)}</option>`).join('');
   }
   const q = ($('m-search')?.value || '').trim().toLowerCase();
+  const kindF = $('m-kind-filter')?.value || 'all';
   const fld = folderSel?.value || 'all';
   const sortBy = $('m-sort')?.value || 'newest';
   let items = state.media.filter((m) => {
+    const k = m.media_kind || 'image';
+    if (kindF !== 'all' && k !== kindF) return false;
     if (fld !== 'all' && (m.folder || '/') !== fld) return false;
     if (q && !(m.filename || '').toLowerCase().includes(q) && !(m.alt || '').toLowerCase().includes(q) && !(m.caption || '').toLowerCase().includes(q)) return false;
     return true;
@@ -1463,17 +1548,29 @@ function renderMedia() {
   $('zcms-media-grid')?.classList.toggle('is-hidden', isTable);
   $('zcms-media-table-wrap')?.classList.toggle('is-hidden', !isTable);
 
-  $('zcms-media-grid').innerHTML = items.map((m) => `<article class="zcms-card">
-    <img class="zcms-media-thumb" src="${escapeAttr(m.url)}?v=${m.bytes_len}" alt="${escapeAttr(m.alt)}" width="${m.width}" height="${m.height}">
+  $('zcms-media-grid').innerHTML = items.map((m) => {
+    const kind = m.media_kind || 'image';
+    let thumbHtml = `<img class="zcms-media-thumb" src="${escapeAttr(m.url)}?v=${m.bytes_len}" alt="${escapeAttr(m.alt)}" width="${m.width || 320}" height="${m.height || 180}">`;
+    if (kind === 'video') {
+      thumbHtml = `<video class="zcms-media-thumb" controls preload="metadata" src="${escapeAttr(m.url)}"></video>`;
+    } else if (kind === 'audio') {
+      thumbHtml = `<div class="zcms-media-thumb" style="display:flex;align-items:center;justify-content:center;background:#f8fafc;padding:.5rem"><audio controls preload="metadata" src="${escapeAttr(m.url)}" style="width:100%"></audio></div>`;
+    } else if (kind === 'document') {
+      thumbHtml = `<div class="zcms-media-thumb" style="display:flex;align-items:center;justify-content:center;background:#eff6ff;color:var(--accent);font-weight:700;font-size:18px">PDF Document</div>`;
+    }
+    const dims = kind === 'image' ? `${m.width}×${m.height} · ` : `${kind.toUpperCase()} · `;
+    return `<article class="zcms-card">
+    ${thumbHtml}
     <strong>${escapeAttr(m.filename)}</strong>
-    <div class="zcms-muted" style="font-size:12px"><code>${escapeAttr(m.folder || '/')}</code> · ${m.width}×${m.height} · ${Math.max(1, Math.round((m.bytes_len || 0) / 1024))} KB</div>
+    <div class="zcms-muted" style="font-size:12px"><code>${escapeAttr(m.folder || '/')}</code> · ${dims}${Math.max(1, Math.round((m.bytes_len || 0) / 1024))} KB</div>
     ${m.caption ? `<div class="zcms-muted" style="font-size:12px">${escapeAttr(m.caption)}</div>` : ''}
     <div class="zcms-btn-group" style="margin-top:.5rem">
-      <button type="button" class="zcms-btn" data-edit-media="${escapeAttr(m.id)}">Edit / Replace</button>
-      <button type="button" class="zcms-btn" data-copy="${escapeAttr(m.url)}">Copy URL</button>
+      <button type="button" class="zcms-btn" data-edit-media="${escapeAttr(m.id)}">Edit</button>
+      <button type="button" class="zcms-btn" data-copy="${escapeAttr(m.url)}">Copy Link</button>
       <button type="button" class="zcms-btn zcms-btn-danger" data-del-media="${escapeAttr(m.id)}">Delete</button>
     </div>
-  </article>`).join('') || '<p class="zcms-muted">No matching media assets.</p>';
+  </article>`;
+  }).join('') || '<p class="zcms-muted">No matching media files.</p>';
 
   if ($('zcms-media-table-body')) {
     $('zcms-media-table-body').innerHTML = items.map((m) => `<tr>
@@ -1743,10 +1840,11 @@ async function refreshAll(selectSlug = null) {
   }
   hideAuthOverlay();
 
-  const [health, entriesRes, themeRes, layoutRes, tplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, trTokRes, auditRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
+  const [health, entriesRes, themeRes, shellRes, layoutRes, tplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, trTokRes, auditRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
     apiJson('/api/v1/health'),
     apiJson('/api/v1/entries'),
     apiJson('/api/v1/theme'),
+    apiJson('/api/v1/theme/shell'),
     apiJson('/api/v1/layout'),
     apiJson('/api/v1/templates'),
     apiJson('/api/v1/media'),
@@ -1785,6 +1883,7 @@ async function refreshAll(selectSlug = null) {
   }
   state.entries = entriesRes.entries || [];
   state.theme = themeRes.theme;
+  if (shellRes.shell) state.themeShell = shellRes.shell;
   state.layout = layoutRes.layout;
   state.templates = tplRes.templates || [];
   state.media = mediaRes.media || [];
@@ -2088,7 +2187,7 @@ function wireEvents() {
   });
 
   // P1 Media Filter/View & Details/Replace Modal
-  ['m-search', 'm-folder-filter', 'm-sort'].forEach((id) => {
+  ['m-search', 'm-kind-filter', 'm-folder-filter', 'm-sort'].forEach((id) => {
     $(id)?.addEventListener($(id).tagName === 'SELECT' ? 'change' : 'input', renderMedia);
   });
   $('m-view-grid')?.addEventListener('click', () => {
@@ -2595,17 +2694,50 @@ function wireEvents() {
       text_primary: $('t-text').value,
       text_muted: $('t-muted').value,
       accent: $('t-accent').value,
+      accent_secondary: $('t-accent2')?.value || null,
       border: $('t-border').value,
       radius_px: Number($('t-radius').value) || 8,
       max_width_px: Number($('t-maxw').value) || 880,
       font_sans: $('t-font-sans').value,
-      font_heading: $('t-font-heading').value
+      font_heading: $('t-font-heading').value,
+      font_pairing: $('t-font-pairing')?.value || 'system-clean',
+      color_mode: $('t-color-mode')?.value || 'light',
+      type_scale: $('t-type-scale')?.value || 'balanced',
+      heading_weight: Number($('t-h-weight')?.value) || 700,
+      button_style: $('t-btn-style')?.value || 'solid',
+      card_style: $('t-card-style')?.value || 'bordered',
+      section_spacing: $('t-sec-spacing')?.value || 'balanced',
+      hero_gradient: Boolean($('t-hero-grad')?.checked)
     };
     const res = await apiJson('/api/v1/theme', { method: 'POST', body: JSON.stringify(theme) });
     if (res.status === 'ok') {
       state.theme = res.theme;
-      showToast('Theme tokens saved');
+      updateContrastBadge(theme.color_mode === 'dark' ? '#f8fafc' : theme.text_primary, theme.color_mode === 'dark' ? '#0b1120' : theme.bg_surface);
+      showToast('Design system style saved');
       updatePreview();
+    }
+  });
+
+  ['t-bg', 't-text', 't-color-mode', 't-font-pairing', 't-btn-style', 't-card-style', 't-hero-grad'].forEach((id) => {
+    $(id)?.addEventListener('change', () => {
+      const mode = $('t-color-mode')?.value || 'light';
+      updateContrastBadge(mode === 'dark' ? '#f8fafc' : $('t-text').value, mode === 'dark' ? '#0b1120' : $('t-bg').value);
+    });
+  });
+
+  $('sh-save-btn')?.addEventListener('click', async () => {
+    const shell = {
+      enabled: Boolean($('sh-enabled')?.checked),
+      custom_header_html: $('sh-header')?.value || '',
+      custom_footer_html: $('sh-footer')?.value || '',
+      custom_css: $('sh-css')?.value || ''
+    };
+    const res = await apiJson('/api/v1/theme/shell', { method: 'POST', body: JSON.stringify(shell) });
+    if (res.status === 'ok') {
+      state.themeShell = res.shell;
+      showToast('Custom HTML/CSS theme shell saved');
+    } else {
+      showToast(res.error || 'Failed saving custom shell');
     }
   });
 

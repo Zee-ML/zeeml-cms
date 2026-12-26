@@ -9,7 +9,7 @@ pub mod theme;
 
 pub use blocks::{
     validate_entry, validate_site_layout, Block, ContentEntry, EntryStatus, FaqItem, FeatureItem,
-    NavLink, PricingTier, SeoMeta, SiteLayout,
+    GalleryImage, NavLink, PricingTier, SeoMeta, SiteLayout,
 };
 pub use integrations::{
     render_integrations_body_start, render_integrations_head, validate_integrations,
@@ -19,8 +19,8 @@ pub use linter::{audit_entry, AuditReport, LintIssue, LintSeverity};
 pub use render::{
     build_json_ld, escape_html, render_blocks_html, render_blocks_html_with_entries,
     render_document_html, render_document_html_full, render_document_html_with_context,
-    render_entry_markdown, render_inline_markdown, render_llms_txt, render_rss_xml,
-    render_sitemap_xml,
+    render_document_html_with_shell, render_entry_markdown, render_inline_markdown,
+    render_llms_txt, render_rss_xml, render_sitemap_xml,
 };
 pub use schemas::{
     strip_private_fields, validate_component_schema, validate_entry_against_schema,
@@ -32,7 +32,7 @@ pub use site_health::{
     PageHealthRow, RedirectChain, RedirectInfo, SiteHealthReport,
 };
 pub use templates::{find_starter_template, list_starter_templates, StarterTemplate};
-pub use theme::{compile_theme_css, ThemeTokens};
+pub use theme::{compile_theme_css, render_font_pairing_head, CustomThemeShell, ThemeTokens};
 
 /// Pure-Rust JSON entrypoint suitable for both native tests and wasm32 hosts.
 pub fn render_and_audit_json(entry_json: &str, site_url: &str, site_name: &str) -> String {

@@ -92,6 +92,7 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 font_heading: "system-ui, -apple-system, 'Segoe UI', sans-serif".to_string(),
                 radius_px: 12,
                 max_width_px: 1020,
+                ..ThemeTokens::default()
             },
             sample_entry: ContentEntry {
                 id: "entry_saas_home".to_string(),
@@ -175,6 +176,7 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 font_heading: "system-ui, -apple-system, 'Segoe UI', sans-serif".to_string(),
                 radius_px: 8,
                 max_width_px: 920,
+                ..ThemeTokens::default()
             },
             sample_entry: ContentEntry {
                 id: "entry_docs_home".to_string(),
@@ -238,6 +240,7 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 font_heading: "Georgia, 'Times New Roman', serif".to_string(),
                 radius_px: 6,
                 max_width_px: 860,
+                ..ThemeTokens::default()
             },
             sample_entry: ContentEntry {
                 id: "entry_portfolio_home".to_string(),
@@ -308,6 +311,7 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 font_heading: "Georgia, 'Times New Roman', serif".to_string(),
                 radius_px: 10,
                 max_width_px: 760,
+                ..ThemeTokens::default()
             },
             sample_entry: ContentEntry {
                 id: "entry_newsletter_home".to_string(),
