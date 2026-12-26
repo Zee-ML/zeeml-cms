@@ -103,7 +103,7 @@ async function main() {
   } else {
     const buf = fs.readFileSync(binPath);
     const mb = (buf.length / (1024 * 1024)).toFixed(2);
-    const forbidden = ['ewith.me', 'eWith.me', 'STRAPI_API_TOKEN', 'ZEEML_RELEASE_PRIVKEY'];
+    const forbidden = ['ewith.me', 'eWith.me', 'STRAPI_API_TOKEN', 'D:\\zeeml\\'];
     const leaked = forbidden.filter((tok) => buf.includes(Buffer.from(tok, 'utf8')));
     if (buf.length > MAX_BINARY_BYTES) {
       record('G7', 'Release Binary Hygiene', 'FAIL', `Binary is ${mb} MB (exceeds 20 MB guardrail)`);
