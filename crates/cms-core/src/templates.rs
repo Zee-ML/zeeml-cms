@@ -43,6 +43,8 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 review_stage: None,
                 review_note: None,
                 custom_fields: Default::default(),
+                template_id: None,
+                layout_overrides: None,
                 blocks: vec![
                     Block::Hero {
                         heading: "Clear writing, fast pages, zero plugin bloat".to_string(),
@@ -117,6 +119,8 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 review_stage: None,
                 review_note: None,
                 custom_fields: Default::default(),
+                template_id: None,
+                layout_overrides: None,
                 blocks: vec![
                     Block::Hero {
                         heading: "Ship product pages and docs in one binary".to_string(),
@@ -201,6 +205,8 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 review_stage: None,
                 review_note: None,
                 custom_fields: Default::default(),
+                template_id: None,
+                layout_overrides: None,
                 blocks: vec![
                     Block::Hero {
                         heading: "Developer Documentation Hub".to_string(),
@@ -265,6 +271,8 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 review_stage: None,
                 review_note: None,
                 custom_fields: Default::default(),
+                template_id: None,
+                layout_overrides: None,
                 blocks: vec![
                     Block::Hero {
                         heading: "Selected Work & Case Studies".to_string(),
@@ -336,6 +344,8 @@ pub fn list_starter_templates() -> Vec<StarterTemplate> {
                 review_stage: None,
                 review_note: None,
                 custom_fields: Default::default(),
+                template_id: None,
+                layout_overrides: None,
                 blocks: vec![
                     Block::Hero {
                         heading: "The Weekly Dispatch".to_string(),

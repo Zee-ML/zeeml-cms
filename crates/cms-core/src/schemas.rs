@@ -78,6 +78,9 @@ pub struct ContentTypeSchema {
     /// When true, enforces at most 1 singleton entry in this collection (Single Type).
     #[serde(default)]
     pub is_single_type: bool,
+    /// Optional default page layout template ID applied to entries in this collection.
+    #[serde(default)]
+    pub default_template_id: Option<String>,
     pub fields: Vec<SchemaField>,
 }
 
@@ -149,6 +152,7 @@ pub fn validate_component_schema(comp: &ComponentSchema) -> Result<(), Vec<Strin
         display_name: comp.display_name.clone(),
         description: comp.category.clone(),
         is_single_type: false,
+        default_template_id: None,
         fields: comp.fields.clone(),
     };
     validate_schema(&as_schema)
@@ -455,6 +459,8 @@ mod tests {
             review_stage: None,
             review_note: None,
             custom_fields: fields,
+            template_id: None,
+            layout_overrides: None,
             blocks: vec![Block::Hero {
                 heading: "Product".to_string(),
                 subheading: "Sub".to_string(),
@@ -476,6 +482,7 @@ mod tests {
             display_name: "Products".to_string(),
             description: "Catalog items".to_string(),
             is_single_type: false,
+            default_template_id: None,
             fields: vec![
                 SchemaField {
                     name: "sku".to_string(),
@@ -554,6 +561,7 @@ mod tests {
             display_name: "Global Banner".to_string(),
             description: "Site-wide announcement".to_string(),
             is_single_type: true,
+            default_template_id: None,
             fields: vec![SchemaField {
                 name: "headline".to_string(),
                 label: "Headline".to_string(),
@@ -586,6 +594,7 @@ mod tests {
             display_name: "Articles".to_string(),
             description: "".to_string(),
             is_single_type: false,
+            default_template_id: None,
             fields: vec![SchemaField {
                 name: "author_ref".to_string(),
                 label: "Author".to_string(),
@@ -668,6 +677,7 @@ mod tests {
             display_name: "Guides".to_string(),
             description: "".to_string(),
             is_single_type: false,
+            default_template_id: None,
             fields: vec![
                 SchemaField {
                     name: "is_sponsored".to_string(),

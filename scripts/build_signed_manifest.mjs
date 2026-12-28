@@ -91,9 +91,10 @@ const releaseObj = {
   target_schema_version: targetSchema,
   security_release: securityRelease,
   highlights: [
-    `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries)`,
-    'Dual-Mode SSR + Headless REST API, RBAC, Rich Media, and Modern Design System',
-    'Ed25519 signed one-click upgrades with pre-flight conflict resolution and atomic rollback',
+    `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries, under 4 MB)`,
+    '6 built-in page layout archetypes, custom reusable PageTemplates, and Site Health monotony advisories',
+    'Optional fail-open Writing & Audio Assistants (grammar, rewrite, originality check, speech narration)',
+    'Argon2id password hashing, embedded WASM preview, and PageTemplate-preserving one-click rollback',
   ],
   breaking_changes: [],
   reserved_schema_fields: [],

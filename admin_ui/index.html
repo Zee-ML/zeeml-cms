@@ -304,7 +304,49 @@
                 <option value="archived">Archived</option>
               </select>
             </label>
+            <label class="zcms-span-2">Page Layout
+              <select id="f-template">
+                <option value="">Use Collection Default</option>
+              </select>
+            </label>
+            <div style="display:flex;align-items:flex-end">
+              <button type="button" id="zcms-apply-tpl-blocks" class="zcms-btn is-hidden" style="width:100%">Load Layout Blueprint</button>
+            </div>
           </div>
+
+          <details class="zcms-drawer" style="margin-bottom:.75rem">
+            <summary>Layout Overrides (Optional)</summary>
+            <div class="zcms-drawer-body zcms-meta-grid">
+              <label>Reading Width (px, 560–1440) <input id="f-ov-width" type="number" min="560" max="1440" placeholder="Inherit"></label>
+              <label>Color Mode
+                <select id="f-ov-color-mode">
+                  <option value="">Inherit</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                  <option value="auto">Auto (System)</option>
+                </select>
+              </label>
+              <label>Type Scale
+                <select id="f-ov-type-scale">
+                  <option value="">Inherit</option>
+                  <option value="compact">Compact</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="editorial">Editorial</option>
+                </select>
+              </label>
+              <label>Schema Type
+                <select id="f-ov-schema">
+                  <option value="">Inherit</option>
+                  <option value="WebPage">WebPage</option>
+                  <option value="Article">Article</option>
+                  <option value="BlogPosting">BlogPosting</option>
+                  <option value="TechArticle">TechArticle</option>
+                </select>
+              </label>
+              <label style="flex-direction:row;align-items:center;gap:.4rem;padding-top:1.1rem"><input id="f-ov-hide-header" type="checkbox"> Hide Header</label>
+              <label style="flex-direction:row;align-items:center;gap:.4rem;padding-top:1.1rem"><input id="f-ov-hide-footer" type="checkbox"> Hide Footer</label>
+            </div>
+          </details>
 
           <!-- DYNAMIC STRUCTURED FIELDS (AUTO-SHOWN WHEN CONTENT GROUP HAS CUSTOM DATA TYPE) -->
           <div id="zcms-custom-fields-card" class="zcms-card is-hidden">
@@ -409,6 +451,14 @@
           <iframe id="zcms-preview-frame" class="zcms-preview-frame" title="Live Page Preview" sandbox="allow-same-origin"></iframe>
           <pre id="zcms-preview-md" class="zcms-code-box is-hidden"></pre>
           <div id="zcms-preview-audit" class="zcms-audit-box is-hidden"></div>
+          <div id="zcms-ai-detect-card" class="zcms-ai-detect-card is-hidden">
+            <div class="zcms-row-between">
+              <strong style="font-size:13px">Originality Check</strong>
+              <button type="button" id="zcms-ai-detect-btn" class="zcms-btn">Run Originality Check</button>
+            </div>
+            <p class="zcms-muted" style="margin:.3rem 0 0;font-size:12px">Scan this page for repetitive or automated-sounding phrasing before approving.</p>
+            <div id="zcms-ai-detect-result" class="zcms-ai-detect-result"></div>
+          </div>
         </aside>
       </section>
 
@@ -427,6 +477,11 @@
               <label>Group ID <input id="sc-id" type="text" placeholder="products"></label>
               <label>Display Name <input id="sc-name" type="text" placeholder="Products"></label>
               <label class="zcms-span-2">Description <input id="sc-desc" type="text" placeholder="Product catalog items with SKU and pricing"></label>
+              <label class="zcms-span-2">Default Page Layout
+                <select id="sc-default-template">
+                  <option value="">Standard Page (default)</option>
+                </select>
+              </label>
               <label class="zcms-span-2" style="flex-direction:row;align-items:center;gap:.4rem"><input id="sc-single" type="checkbox"> <strong>Single-Item Setting</strong> (only 1 entry allowed, e.g. Site Announcement Banner)</label>
             </div>
             <div class="zcms-row-between" style="margin-bottom:.5rem">
@@ -544,6 +599,11 @@
             </table>
           </div>
         </div>
+        <div id="zcms-sh-monotony-card" class="zcms-card is-hidden" style="margin-top:1rem">
+          <h3 style="margin-top:0">Content Format Variety</h3>
+          <p class="zcms-muted" style="margin-top:0;font-size:12px">Advisory only (does not penalize your score). Flags collections where almost every published page shares the exact same layout and block pattern.</p>
+          <div id="zcms-sh-monotony-list" class="zcms-audit-box"></div>
+        </div>
       </section>
 
       <!-- SECTION: SEARCH & AI VISITORS (CRAWLER PULSE) -->
@@ -654,6 +714,67 @@
 
         <h3>Template Library</h3>
         <div id="zcms-templates-grid" class="zcms-cards-grid"></div>
+
+        <div class="zcms-divider"></div>
+        <h3>Page Layouts (Built-in &amp; Custom)</h3>
+        <p class="zcms-muted" style="margin-top:0;font-size:12.5px">Assign different structural layouts per page or per collection without breaking your global brand colors and fonts.</p>
+        <div id="zcms-page-layouts-grid" class="zcms-cards-grid" style="margin-bottom:1rem"></div>
+
+        <div class="zcms-card">
+          <h3 style="margin-top:0">Create or Edit Custom Page Layout</h3>
+          <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr 1fr;margin-bottom:.65rem">
+            <label>Layout ID <input id="pt-id" type="text" placeholder="release-note"></label>
+            <label>Display Name <input id="pt-name" type="text" placeholder="Release Note"></label>
+            <label>Base Archetype
+              <select id="pt-archetype">
+                <option value="standard">Standard Page</option>
+                <option value="editorial">Editorial Article</option>
+                <option value="docs-toc">Docs with Sticky TOC</option>
+                <option value="brief">Brief Note / Changelog</option>
+                <option value="feature">Feature / Case Study</option>
+                <option value="landing">Landing / Campaign</option>
+              </select>
+            </label>
+            <label class="zcms-span-2">Description <input id="pt-desc" type="text" placeholder="Compact layout for release notes and short updates"></label>
+            <label>Schema Type
+              <select id="pt-schema">
+                <option value="">Archetype Default</option>
+                <option value="WebPage">WebPage</option>
+                <option value="Article">Article</option>
+                <option value="BlogPosting">BlogPosting</option>
+                <option value="TechArticle">TechArticle</option>
+              </select>
+            </label>
+            <label>Reading Width (px) <input id="pt-width" type="number" min="560" max="1440" placeholder="Inherit"></label>
+            <label>Color Mode
+              <select id="pt-color-mode">
+                <option value="">Inherit</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="auto">Auto</option>
+              </select>
+            </label>
+            <label>Type Scale
+              <select id="pt-type-scale">
+                <option value="">Inherit</option>
+                <option value="compact">Compact</option>
+                <option value="balanced">Balanced</option>
+                <option value="editorial">Editorial</option>
+              </select>
+            </label>
+            <label style="flex-direction:row;align-items:center;gap:.4rem"><input id="pt-hide-header" type="checkbox"> Hide Header</label>
+            <label style="flex-direction:row;align-items:center;gap:.4rem"><input id="pt-hide-footer" type="checkbox"> Hide Footer</label>
+          </div>
+          <label>Scoped CSS (optional, max 16 KB) <textarea id="pt-css" rows="3" style="font-family:monospace;font-size:12px" placeholder=".zcms-tpl-release-note .zcms-doc-header { border-bottom-width: 2px; }"></textarea></label>
+          <div class="zcms-theme-grid" style="grid-template-columns:1fr 1fr;margin:.5rem 0 .75rem">
+            <label>Custom Header HTML (optional, sanitized) <textarea id="pt-header-html" rows="2" style="font-family:monospace;font-size:12px" placeholder="<header class=&quot;top&quot;>...</header>"></textarea></label>
+            <label>Custom Footer HTML (optional, sanitized) <textarea id="pt-footer-html" rows="2" style="font-family:monospace;font-size:12px" placeholder="<footer>...</footer>"></textarea></label>
+          </div>
+          <div class="zcms-btn-group">
+            <button type="button" id="pt-save-btn" class="zcms-btn zcms-btn-primary">Save Custom Layout</button>
+            <button type="button" id="pt-reset-btn" class="zcms-btn">Reset Form</button>
+          </div>
+        </div>
       </section>
 
       <!-- SECTION: COLORS & FONTS (MODERN DESIGN SYSTEM) -->
@@ -945,6 +1066,25 @@
             </details>
           </div>
         </div>
+        <div class="zcms-card" id="zcms-ai-status-card" style="margin-top:1rem">
+          <div class="zcms-row-between">
+            <div>
+              <h3 style="margin:0">Writing &amp; Audio Assistants</h3>
+              <p class="zcms-muted" style="margin:.25rem 0 0;font-size:12px">Optional server-side assistants configured via <code>ZEEML_AI_URL</code> and <code>ZEEML_TTS_URL</code>. When unset or offline, controls stay hidden automatically.</p>
+            </div>
+            <button type="button" id="zcms-ai-refresh-btn" class="zcms-btn">Refresh Status</button>
+          </div>
+          <div class="zcms-ai-status-grid">
+            <div class="zcms-ai-status-row">
+              <span><strong>Writing Assistant</strong> (Grammar, Rewrite, Originality)</span>
+              <span id="zcms-ai-writing-badge" class="zcms-badge zcms-badge-subtle">Not Configured</span>
+            </div>
+            <div class="zcms-ai-status-row">
+              <span><strong>Audio Narration</strong> (Text-to-Speech)</span>
+              <span id="zcms-ai-tts-badge" class="zcms-badge zcms-badge-subtle">Not Configured</span>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- SECTION: TEAM, ACCESS & EMAIL (SETTINGS) -->
@@ -1184,7 +1324,7 @@
           <div class="zcms-card">
             <div class="zcms-row-between">
               <h3 style="margin:0">Active Version</h3>
-              <span id="upg-active-badge" class="zcms-badge zcms-badge-ok">v0.1.0</span>
+              <span id="upg-active-badge" class="zcms-badge zcms-badge-ok">v1.0.0</span>
             </div>
             <div id="upg-active-meta" class="zcms-muted" style="margin-top:.6rem;font-size:13px;line-height:1.6">Loading system version...</div>
           </div>

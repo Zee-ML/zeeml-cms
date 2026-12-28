@@ -28,8 +28,18 @@ pub struct CmsConfig {
     pub api_token: Option<String>,
     /// Optional fail-open Content AI sidecar URL (e.g., M33 or Ollama). None by default.
     pub ai_sidecar_url: Option<String>,
+    /// Optional Bearer API key sent to the AI sidecar. None by default.
+    pub ai_api_key: Option<String>,
     /// Optional fail-open TTS sidecar URL (e.g., M42-Orion). None by default (Guardrail #8).
     pub tts_sidecar_url: Option<String>,
+    /// Optional Bearer API key sent to the TTS sidecar. None by default.
+    pub tts_api_key: Option<String>,
+    /// Request timeout (seconds) for Writing Assistant sidecar calls.
+    pub ai_timeout_secs: u64,
+    /// Request timeout (seconds) for Audio Narration sidecar calls.
+    pub tts_timeout_secs: u64,
+    /// Maximum concurrent in-flight AI/TTS proxy requests.
+    pub ai_max_concurrent: usize,
     /// Signed release manifest URL (defaults to https://releases.zeeml.com/cms/releases.json).
     pub update_manifest_url: String,
     /// Optional Ed25519 public key hex override for custom/staging release signing.
@@ -78,10 +88,35 @@ impl CmsConfig {
             .filter(|s| !s.trim().is_empty());
         let ai_sidecar_url = std::env::var("ZEEML_AI_URL")
             .ok()
-            .filter(|s| !s.trim().is_empty());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ai_api_key = std::env::var("ZEEML_AI_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let tts_sidecar_url = std::env::var("ZEEML_TTS_URL")
             .ok()
-            .filter(|s| !s.trim().is_empty());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let tts_api_key = std::env::var("ZEEML_TTS_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ai_timeout_secs = std::env::var("ZEEML_AI_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(45)
+            .clamp(5, 120);
+        let tts_timeout_secs = std::env::var("ZEEML_TTS_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(90)
+            .clamp(10, 240);
+        let ai_max_concurrent = std::env::var("ZEEML_AI_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 8);
         let update_manifest_url = std::env::var("ZEEML_CMS_UPDATE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -104,7 +139,12 @@ impl CmsConfig {
             trusted_proxies,
             api_token,
             ai_sidecar_url,
+            ai_api_key,
             tts_sidecar_url,
+            tts_api_key,
+            ai_timeout_secs,
+            tts_timeout_secs,
+            ai_max_concurrent,
             update_manifest_url,
             update_pubkey_hex,
         }

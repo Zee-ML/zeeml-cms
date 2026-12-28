@@ -1,3 +1,4 @@
+use crate::ai::{self, AiSlotGuard};
 use crate::config::CmsConfig;
 use crate::crawler_pulse::{build_crawl_event, build_crawler_pulse, parse_access_logs};
 use crate::guardrails::{constant_time_eq, is_same_origin_csrf_safe};
@@ -17,12 +18,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
-    analyze_site_health_with_layout, audit_entry, find_starter_template, list_starter_templates,
-    render_document_html_with_context, render_document_html_with_shell, render_entry_markdown,
-    render_llms_txt, render_rss_xml, render_sitemap_xml, strip_private_fields, validate_entry,
+    analyze_site_health_with_templates, audit_entry, find_starter_template,
+    list_builtin_page_templates, list_starter_templates, render_document_html_with_template,
+    render_entry_markdown, render_llms_txt, render_rss_xml, render_sitemap_xml,
+    resolve_effective_template, strip_private_fields, validate_entry,
     validate_entry_against_schema_with_components, validate_integrations, validate_site_layout,
-    ComponentSchema, ContentEntry, ContentTypeSchema, CustomThemeShell, EntryStatus, RedirectInfo,
-    SiteIntegrations, SiteLayout, StarterTemplate, ThemeTokens,
+    ComponentSchema, ContentEntry, ContentTypeSchema, CustomThemeShell, EntryStatus, PageTemplate,
+    RedirectInfo, SiteIntegrations, SiteLayout, StarterTemplate, ThemeTokens,
 };
 
 const EMBED_ADMIN_HTML: &str = include_str!("../../../admin_ui/index.html");
@@ -30,6 +32,7 @@ const EMBED_ADMIN_JS: &str = include_str!("../../../admin_ui/app.js");
 const EMBED_ADMIN_CSS: &str = include_str!("../../../admin_ui/styles.css");
 const EMBED_BRAND_LOCKUP_SVG: &str = include_str!("../../../admin_ui/brand-lockup.svg");
 const EMBED_BRAND_FAVICON_SVG: &str = include_str!("../../../admin_ui/brand-favicon.svg");
+const EMBED_CMS_CORE_WASM: &[u8] = include_bytes!("../../../admin_ui/cms_core.wasm");
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
 impl Drop for ActiveConnGuard {
@@ -390,6 +393,12 @@ fn required_permission(method: &str, path: &str) -> &'static str {
     if path.starts_with("/api/v1/webhooks") || path.starts_with("/api/v1/forms/submissions") {
         return "webhooks:manage";
     }
+    if path == "/api/v1/ai/tts" {
+        return "media:write";
+    }
+    if path.starts_with("/api/v1/ai/") {
+        return if is_write { "entries:write" } else { "entries:read" };
+    }
     if path.starts_with("/api/v1/media") {
         return if is_write { "media:write" } else { "entries:read" };
     }
@@ -401,6 +410,7 @@ fn required_permission(method: &str, path: &str) -> &'static str {
         || path.starts_with("/api/v1/integrations")
         || path.starts_with("/api/v1/redirects")
         || path.starts_with("/api/v1/templates")
+        || path.starts_with("/api/v1/page-templates")
         || path.starts_with("/api/v1/schemas")
     {
         return if is_write { "settings:write" } else { "entries:read" };
@@ -443,7 +453,11 @@ fn role_allows(role: &str, method: &str, path: &str) -> bool {
                 && (path == "/api/v1/entries"
                     || path == "/api/v1/entries/workflow"
                     || path == "/api/v1/media"
-                    || path == "/api/v1/media/update")
+                    || path == "/api/v1/media/update"
+                    || path == "/api/v1/ai/grammar"
+                    || path == "/api/v1/ai/rewrite"
+                    || path == "/api/v1/ai/detect"
+                    || path == "/api/v1/ai/tts")
         }
         _ => false,
     }
@@ -471,6 +485,7 @@ fn is_sensitive_admin_get(path: &str) -> bool {
         || path == "/api/v1/forms/submissions"
         || path == "/api/v1/system/backup"
         || path == "/api/v1/system/diagnostic"
+        || path == "/api/v1/ai/status"
         || path.starts_with("/api/v1/system/upgrades")
         || (path.starts_with("/api/v1/settings/") && path != "/api/v1/settings/branding")
 }
@@ -695,16 +710,26 @@ pub(crate) fn handle_connection(
         return write_bytes(&mut stream, 200, "image/svg+xml", svg.as_bytes(), true, Some("public, max-age=86400"), None);
     }
     if method == "GET" && path == "/admin/cms_core.wasm" {
-        let wasm_candidates = [
-            cfg.admin_ui_dir.join("cms_core.wasm"),
-            std::path::PathBuf::from("target/wasm32-unknown-unknown/release/zeeml_cms_core.wasm"),
-        ];
-        for cand in wasm_candidates {
-            if let Ok(bytes) = fs::read(&cand) {
-                return write_bytes(&mut stream, 200, "application/wasm", &bytes, true, None, None);
+        if cfg.dev_ui_from_disk {
+            let wasm_candidates = [
+                cfg.admin_ui_dir.join("cms_core.wasm"),
+                std::path::PathBuf::from("target/wasm32-unknown-unknown/release/zeeml_cms_core.wasm"),
+            ];
+            for cand in wasm_candidates {
+                if let Ok(bytes) = fs::read(&cand) {
+                    return write_bytes(&mut stream, 200, "application/wasm", &bytes, true, None, None);
+                }
             }
         }
-        return write_text(&mut stream, 404, "text/plain; charset=utf-8", "Wasm module not built", true, None);
+        return write_bytes(
+            &mut stream,
+            200,
+            "application/wasm",
+            EMBED_CMS_CORE_WASM,
+            true,
+            Some("public, max-age=3600"),
+            None,
+        );
     }
 
     // 2. Public Media serving (/media/<id>) with O(1) RAM streaming & RFC 9110 HTTP 206/416 Range support
@@ -884,6 +909,12 @@ pub(crate) fn handle_connection(
             reader.read_exact(&mut body)?;
         }
 
+        if path.starts_with("/api/v1/ai/") {
+            let ai_sock_timeout = Duration::from_secs(cfg.tts_timeout_secs.max(cfg.ai_timeout_secs) + 10);
+            let _ = stream.set_read_timeout(Some(ai_sock_timeout));
+            let _ = stream.set_write_timeout(Some(ai_sock_timeout));
+        }
+
         return handle_api(
             method,
             path,
@@ -976,7 +1007,10 @@ pub(crate) fn handle_connection(
                 let integrations = storage.get_integrations().unwrap_or_default();
                 let shell = storage.get_custom_theme_shell().unwrap_or_default();
                 let all_entries = storage.list_entries().unwrap_or_default();
-                let html = render_document_html_with_shell(
+                let schemas = storage.list_schemas().unwrap_or_default();
+                let custom_page_tpls = storage.list_page_templates().unwrap_or_default();
+                let eff_tpl = resolve_effective_template(&entry, &schemas, &custom_page_tpls);
+                let html = render_document_html_with_template(
                     &cfg.site_url,
                     &cfg.site_name,
                     &entry,
@@ -985,6 +1019,7 @@ pub(crate) fn handle_connection(
                     &integrations,
                     &all_entries,
                     &shell,
+                    &eff_tpl,
                 );
                 write_cached_text(&mut stream, "text/html; charset=utf-8", &html, &if_none_match, false)
             }
@@ -1772,7 +1807,20 @@ fn handle_api(
                         let theme = storage.get_theme().unwrap_or_default();
                         let layout = storage.get_site_layout().unwrap_or_default();
                         let all_entries = storage.list_entries().unwrap_or_default();
-                        let html = render_document_html_with_context(&cfg.site_url, &cfg.site_name, &entry, &theme, &layout, &all_entries);
+                        let all_schemas = storage.list_schemas().unwrap_or_default();
+                        let custom_page_tpls = storage.list_page_templates().unwrap_or_default();
+                        let eff_tpl = resolve_effective_template(&entry, &all_schemas, &custom_page_tpls);
+                        let html = render_document_html_with_template(
+                            &cfg.site_url,
+                            &cfg.site_name,
+                            &entry,
+                            &theme,
+                            &layout,
+                            &SiteIntegrations::default(),
+                            &all_entries,
+                            &CustomThemeShell::default(),
+                            &eff_tpl,
+                        );
                         let markdown = render_entry_markdown(&entry);
                         let audit = audit_entry(&entry, &html);
                         let populate = query
@@ -1878,7 +1926,20 @@ fn handle_api(
                         let theme = storage.get_theme().unwrap_or_default();
                         let layout = storage.get_site_layout().unwrap_or_default();
                         let all_entries = storage.list_entries().unwrap_or_default();
-                        let html = render_document_html_with_context(&cfg.site_url, &cfg.site_name, &entry, &theme, &layout, &all_entries);
+                        let all_schemas = storage.list_schemas().unwrap_or_default();
+                        let custom_page_tpls = storage.list_page_templates().unwrap_or_default();
+                        let eff_tpl = resolve_effective_template(&entry, &all_schemas, &custom_page_tpls);
+                        let html = render_document_html_with_template(
+                            &cfg.site_url,
+                            &cfg.site_name,
+                            &entry,
+                            &theme,
+                            &layout,
+                            &SiteIntegrations::default(),
+                            &all_entries,
+                            &CustomThemeShell::default(),
+                            &eff_tpl,
+                        );
                         let audit = audit_entry(&entry, &html);
                         let ev_name = if entry.status == EntryStatus::Published {
                             "entry.published"
@@ -2049,7 +2110,8 @@ fn handle_api(
                 "integrations": storage.get_integrations().unwrap_or_default(),
                 "webhooks": storage.list_webhooks().unwrap_or_default(),
                 "schemas": storage.list_schemas().unwrap_or_default(),
-                "custom_templates": storage.list_custom_templates().unwrap_or_default()
+                "custom_templates": storage.list_custom_templates().unwrap_or_default(),
+                "page_templates": storage.list_page_templates().unwrap_or_default()
             })
             .to_string();
             write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
@@ -2174,6 +2236,42 @@ fn handle_api(
             },
             Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid template JSON: {e}") }).to_string(), true, None),
         },
+        ("GET", "/api/v1/page-templates") => {
+            let built_in = list_builtin_page_templates();
+            let custom = storage.list_page_templates().unwrap_or_default();
+            let mut all = built_in.clone();
+            all.extend(custom.clone());
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({ "status": "ok", "built_in": built_in, "custom": custom, "all": all }).to_string(),
+                true,
+                None,
+            )
+        }
+        ("POST", "/api/v1/page-templates") => match serde_json::from_slice::<PageTemplate>(body) {
+            Ok(tpl) => match storage.put_page_template(&tpl) {
+                Ok(_) => {
+                    log_audit(&storage, identity, "page_template.saved", &tpl.id, &tpl.name);
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "template": tpl }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            },
+            Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid page template JSON: {e}") }).to_string(), true, None),
+        },
+        ("DELETE", "/api/v1/page-templates") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            match storage.delete_page_template(id) {
+                Ok(deleted) => {
+                    if deleted {
+                        log_audit(&storage, identity, "page_template.deleted", id, "deleted");
+                    }
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
         ("DELETE", "/api/v1/templates/custom") => {
             let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
             let deleted = storage.delete_custom_template(id).unwrap_or(false);
@@ -2291,15 +2389,34 @@ fn handle_api(
                 .and_then(|l| serde_json::from_value(l.clone()).ok())
                 .unwrap_or_else(|| storage.get_site_layout().unwrap_or_default());
             let all_entries = storage.list_entries().unwrap_or_default();
+            let schemas: Vec<ContentTypeSchema> = v
+                .get("schemas")
+                .and_then(|s| serde_json::from_value(s.clone()).ok())
+                .unwrap_or_else(|| storage.list_schemas().unwrap_or_default());
+            let custom_page_tpls: Vec<PageTemplate> = v
+                .get("page_templates")
+                .and_then(|p| serde_json::from_value(p.clone()).ok())
+                .unwrap_or_else(|| storage.list_page_templates().unwrap_or_default());
             match serde_json::from_value::<ContentEntry>(entry_val) {
                 Ok(entry) => {
                     if let Err(errs) = validate_entry(&entry) {
                         return write_text(stream, 400, "application/json; charset=utf-8", &json!({ "ok": false, "validation_errors": errs }).to_string(), true, None);
                     }
-                    let html = render_document_html_with_context(&cfg.site_url, &cfg.site_name, &entry, &theme, &layout, &all_entries);
+                    let eff_tpl = resolve_effective_template(&entry, &schemas, &custom_page_tpls);
+                    let html = render_document_html_with_template(
+                        &cfg.site_url,
+                        &cfg.site_name,
+                        &entry,
+                        &theme,
+                        &layout,
+                        &SiteIntegrations::default(),
+                        &all_entries,
+                        &CustomThemeShell::default(),
+                        &eff_tpl,
+                    );
                     let markdown = render_entry_markdown(&entry);
                     let audit = audit_entry(&entry, &html);
-                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "ok": true, "html": html, "markdown": markdown, "audit": audit }).to_string(), true, None)
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "ok": true, "html": html, "markdown": markdown, "audit": audit, "effective_template_id": eff_tpl.id, "effective_archetype": eff_tpl.archetype.as_str() }).to_string(), true, None)
                 }
                 Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "ok": false, "validation_errors": [e.to_string()] }).to_string(), true, None),
             }
@@ -2308,6 +2425,8 @@ fn handle_api(
             let entries = storage.list_entries().unwrap_or_default();
             let theme = storage.get_theme().unwrap_or_default();
             let layout = storage.get_site_layout().unwrap_or_default();
+            let schemas = storage.list_schemas().unwrap_or_default();
+            let custom_page_tpls = storage.list_page_templates().unwrap_or_default();
             let redirects: Vec<RedirectInfo> = storage
                 .list_redirects()
                 .unwrap_or_default()
@@ -2318,7 +2437,7 @@ fn handle_api(
                     status_code: r.status_code,
                 })
                 .collect();
-            let report = analyze_site_health_with_layout(&cfg.site_url, &cfg.site_name, &entries, &redirects, &theme, &layout);
+            let report = analyze_site_health_with_templates(&cfg.site_url, &cfg.site_name, &entries, &redirects, &theme, &layout, &schemas, &custom_page_tpls);
             write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "site_health": report }).to_string(), true, None)
         }
         ("GET", "/api/v1/seo/crawler-pulse") => {
@@ -2476,6 +2595,60 @@ fn handle_api(
             let deleted = storage.delete_form_submission(id).unwrap_or(false);
             write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
         }
+        ("GET", "/api/v1/ai/status") => {
+            let status_json = ai::probe_sidecars(cfg);
+            write_text(stream, 200, "application/json; charset=utf-8", &status_json.to_string(), true, None)
+        }
+        ("POST", "/api/v1/ai/grammar") => {
+            let Some(_slot) = AiSlotGuard::try_acquire(cfg.ai_max_concurrent) else {
+                return write_ai_busy(stream);
+            };
+            match ai::run_grammar_check(cfg, body) {
+                Ok(resp) => write_text(stream, 200, "application/json; charset=utf-8", &resp.to_string(), true, None),
+                Err(err) => write_text(stream, err.status_code(), "application/json; charset=utf-8", &json!({ "status": "error", "error": err.message() }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/ai/rewrite") => {
+            let Some(_slot) = AiSlotGuard::try_acquire(cfg.ai_max_concurrent) else {
+                return write_ai_busy(stream);
+            };
+            match ai::run_rewrite(cfg, body) {
+                Ok(resp) => write_text(stream, 200, "application/json; charset=utf-8", &resp.to_string(), true, None),
+                Err(err) => write_text(stream, err.status_code(), "application/json; charset=utf-8", &json!({ "status": "error", "error": err.message() }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/ai/detect") => {
+            let Some(_slot) = AiSlotGuard::try_acquire(cfg.ai_max_concurrent) else {
+                return write_ai_busy(stream);
+            };
+            match ai::run_ai_detect(cfg, body) {
+                Ok(resp) => write_text(stream, 200, "application/json; charset=utf-8", &resp.to_string(), true, None),
+                Err(err) => write_text(stream, err.status_code(), "application/json; charset=utf-8", &json!({ "status": "error", "error": err.message() }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/ai/tts") => {
+            let Some(_slot) = AiSlotGuard::try_acquire(cfg.ai_max_concurrent) else {
+                return write_ai_busy(stream);
+            };
+            match ai::run_tts_synthesize(cfg, &storage, body) {
+                Ok(resp) => {
+                    if let Some(asset) = resp.get("asset") {
+                        let url = asset.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        let id = asset.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let filename = asset.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+                        let dur = resp.get("duration_sec").and_then(|v| v.as_u64()).unwrap_or(0);
+                        log_audit(&storage, identity, "ai.tts_generated", url, &format!("duration={dur}s"));
+                        dispatch_webhooks_async(
+                            Arc::clone(&storage),
+                            "media.created",
+                            json!({ "id": id, "url": url, "filename": filename, "folder": "/audio" }),
+                        );
+                    }
+                    write_text(stream, 200, "application/json; charset=utf-8", &resp.to_string(), true, None)
+                }
+                Err(err) => write_text(stream, err.status_code(), "application/json; charset=utf-8", &json!({ "status": "error", "error": err.message() }).to_string(), true, None),
+            }
+        }
         _ => write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"API route not found"}"#, true, None),
     }
 }
@@ -2494,6 +2667,17 @@ fn write_cached_text(
         return stream.flush();
     }
     write_text(stream, 200, content_type, body, noindex, Some(&etag))
+}
+
+fn write_ai_busy(stream: &mut TcpStream) -> Result<(), std::io::Error> {
+    let body = r#"{"status":"error","error":"Assistant is busy. Please retry in a moment."}"#;
+    let hdr = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: 3\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex, nofollow\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
 }
 
 fn write_text(
@@ -2607,7 +2791,12 @@ mod security_tests {
             trusted_proxies,
             api_token: None,
             ai_sidecar_url: None,
+            ai_api_key: None,
             tts_sidecar_url: None,
+            tts_api_key: None,
+            ai_timeout_secs: 45,
+            tts_timeout_secs: 90,
+            ai_max_concurrent: 2,
             update_manifest_url: "https://releases.zeeml.com/cms/releases.json".to_string(),
             update_pubkey_hex: None,
         };
@@ -2870,6 +3059,255 @@ mod security_tests {
         );
         let resp_entries = send_raw_http(&cfg, storage, &req_entries);
         assert!(resp_entries.starts_with("HTTP/1.1 200 OK"), "got: {resp_entries}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_test_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    fn make_test_wav_b64() -> String {
+        let samples: Vec<i16> = (0..2400).map(|i| if i % 2 == 0 { 400 } else { -400 }).collect();
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&24000u32.to_le_bytes());
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        encode_test_b64(&wav)
+    }
+
+    #[test]
+    fn http_ai_and_tts_sidecars_end_to_end_and_hardening() {
+        // Spawn mock M33 + M42 server on loopback
+        let mock_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai");
+        let mock_addr = mock_listener.local_addr().expect("mock addr");
+        let mock_url = format!("http://{mock_addr}");
+        let wav_b64 = make_test_wav_b64();
+        let wav_b64_clone = wav_b64.clone();
+        let seen_routes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_routes);
+        let saw_auth_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_clone = Arc::clone(&saw_auth_key);
+
+        let mock_handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut s, _)) = mock_listener.accept() else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() { continue; }
+                let mut cl = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() { break; }
+                    if line.trim().is_empty() { break; }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("authorization")
+                            && v.trim() == "Bearer secret-sidecar-key"
+                        {
+                            auth_clone.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 { let _ = reader.read_exact(&mut body); }
+                let req_path = first.split_whitespace().nth(1).unwrap_or("/");
+                if req_path == "/api/triangulum/routes" {
+                    let resp_body = r#"{"status":"ok"}"#;
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                    let _ = s.write_all(r.as_bytes());
+                } else if req_path == "/health" {
+                    let resp_body = r#"{"status":"ok","ready":true}"#;
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                    let _ = s.write_all(r.as_bytes());
+                } else if req_path == "/api/triangulum/tool" {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    if let Some(rt) = v.get("route").and_then(|x| x.as_str()) {
+                        seen_clone.lock().unwrap().push(rt.to_string());
+                    }
+                    let resp_body = r#"{"handled":true,"text":"This sentence reads cleanly now."}"#;
+                    // Return chunked transfer to verify chunked decoding
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{resp_body}\r\n0\r\n\r\n", resp_body.len());
+                    let _ = s.write_all(r.as_bytes());
+                } else if req_path == "/api/triangulum/detect" {
+                    let resp_body = r#"{"handled":true,"ai_probability":24.5,"explanation":"Natural phrasing from M33.","sentences":[{"text":"This is human prose.","ai_probability":20.0}]}"#;
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                    let _ = s.write_all(r.as_bytes());
+                } else if req_path == "/api/synthesize" {
+                    let resp_body = format!(r#"{{"status":"ok","m42_wav_b64":"{wav_b64_clone}"}}"#);
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                    let _ = s.write_all(r.as_bytes());
+                }
+            }
+        });
+
+        let (mut cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        cfg.ai_sidecar_url = Some(mock_url.clone());
+        cfg.ai_api_key = Some("secret-sidecar-key".to_string());
+        cfg.tts_sidecar_url = Some(mock_url.clone());
+        cfg.tts_api_key = Some("secret-sidecar-key".to_string());
+
+        // Role & permission checks
+        assert!(role_allows("author", "POST", "/api/v1/ai/grammar"));
+        assert!(role_allows("author", "POST", "/api/v1/ai/rewrite"));
+        assert!(role_allows("author", "POST", "/api/v1/ai/detect"));
+        assert!(role_allows("author", "POST", "/api/v1/ai/tts"));
+        assert_eq!(required_permission("POST", "/api/v1/ai/tts"), "media:write");
+        assert!(is_sensitive_admin_get("/api/v1/ai/status"));
+
+        // Anonymous request blocked in prod mode
+        let anon_req = "GET /api/v1/ai/status HTTP/1.1\r\nHost: cms.example.com\r\n\r\n";
+        let anon_resp = send_raw_http(&cfg, Arc::clone(&storage), anon_req);
+        assert!(anon_resp.starts_with("HTTP/1.1 401 Unauthorized"), "got: {anon_resp}");
+
+        // Read-only token blocked from POST /api/v1/ai/grammar
+        let (_, ro_tok) = storage
+            .create_api_token("RO", "Read", "read_only", vec![], None)
+            .expect("create ro token");
+        let ro_body = r#"{"text":"This sentense has typo."}"#;
+        let ro_req = format!("POST /api/v1/ai/grammar HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {ro_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ro_body}", ro_body.len());
+        let ro_resp = send_raw_http(&cfg, Arc::clone(&storage), &ro_req);
+        assert!(ro_resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {ro_resp}");
+
+        // Full token exercises all 5 endpoints
+        let (_, full_tok) = storage
+            .create_api_token("Admin", "Full", "full_access", vec![], None)
+            .expect("create full token");
+
+        // 1. Status probe (never leaks URL or bearer key)
+        let st_req = format!("GET /api/v1/ai/status HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n");
+        let st_resp = send_raw_http(&cfg, Arc::clone(&storage), &st_req);
+        assert!(st_resp.starts_with("HTTP/1.1 200 OK"), "got: {st_resp}");
+        assert!(st_resp.contains(r#""reachable":true"#), "got: {st_resp}");
+        assert!(!st_resp.contains(&mock_url), "status must not leak URL");
+        assert!(!st_resp.contains("secret-sidecar-key"), "status must not leak key");
+
+        // 2. Grammar (chunked upstream response)
+        let g_body = r#"{"text":"This sentense need fix."}"#;
+        let g_req = format!("POST /api/v1/ai/grammar HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{g_body}", g_body.len());
+        let g_resp = send_raw_http(&cfg, Arc::clone(&storage), &g_req);
+        assert!(g_resp.starts_with("HTTP/1.1 200 OK"), "got: {g_resp}");
+        assert!(g_resp.contains("This sentence reads cleanly now."), "got: {g_resp}");
+        assert!(g_resp.contains("word_diff"), "got: {g_resp}");
+
+        // 3. Rewrite natural -> /ai-humanizer
+        let rw_body = r#"{"text":"This is robotic phrasing.","mode":"natural"}"#;
+        let rw_req = format!("POST /api/v1/ai/rewrite HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rw_body}", rw_body.len());
+        let rw_resp = send_raw_http(&cfg, Arc::clone(&storage), &rw_req);
+        assert!(rw_resp.starts_with("HTTP/1.1 200 OK"), "got: {rw_resp}");
+        assert!(rw_resp.contains(r#""mode":"natural""#), "got: {rw_resp}");
+
+        // 4. Detect (scrubs internal names)
+        let d_body = r#"{"text":"This is a clean sample sentence written for testing."}"#;
+        let d_req = format!("POST /api/v1/ai/detect HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{d_body}", d_body.len());
+        let d_resp = send_raw_http(&cfg, Arc::clone(&storage), &d_req);
+        assert!(d_resp.starts_with("HTTP/1.1 200 OK"), "got: {d_resp}");
+        assert!(d_resp.contains("Likely Human-Written"), "got: {d_resp}");
+        assert!(!d_resp.contains("M33"), "internal codename must be scrubbed: {d_resp}");
+
+        // 5. TTS saves valid WAV in MediaStore
+        let tts_body = r#"{"title":"Demo","slug":"/demo","text":"Hello readers, welcome to the audio version of this guide.","voice_id":"orion_heart_f","speed":1.0}"#;
+        let tts_req = format!("POST /api/v1/ai/tts HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{tts_body}", tts_body.len());
+        let tts_resp = send_raw_http(&cfg, Arc::clone(&storage), &tts_req);
+        assert!(tts_resp.starts_with("HTTP/1.1 200 OK"), "got: {tts_resp}");
+        assert!(tts_resp.contains("/media/"), "got: {tts_resp}");
+        assert!(tts_resp.contains(".wav"), "got: {tts_resp}");
+
+        let _ = mock_handle.join();
+        assert!(saw_auth_key.load(Ordering::SeqCst), "Bearer API key must be forwarded");
+        let routes = seen_routes.lock().unwrap().clone();
+        assert_eq!(routes, vec!["/grammar-checker", "/ai-humanizer"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_ai_status_fails_open_when_unconfigured() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_, full_tok) = storage
+            .create_api_token("Admin", "Full", "full_access", vec![], None)
+            .expect("create full token");
+        let req = format!("GET /api/v1/ai/status HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n");
+        let resp = send_raw_http(&cfg, Arc::clone(&storage), &req);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(resp.contains(r#""configured":false"#), "got: {resp}");
+        assert!(resp.contains(r#""reachable":false"#), "got: {resp}");
+
+        let g_body = r#"{"text":"Check this sentence."}"#;
+        let g_req = format!("POST /api/v1/ai/grammar HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{g_body}", g_body.len());
+        let g_resp = send_raw_http(&cfg, storage, &g_req);
+        assert!(g_resp.starts_with("HTTP/1.1 503 Service Unavailable"), "got: {g_resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_page_templates_crud_blocks_builtins_and_xss() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_, full_tok) = storage
+            .create_api_token("Admin", "Full", "full_access", vec![], None)
+            .expect("create full token");
+
+        // GET returns all 6 built-in archetypes
+        let get_req = format!("GET /api/v1/page-templates HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n");
+        let get_resp = send_raw_http(&cfg, Arc::clone(&storage), &get_req);
+        assert!(get_resp.starts_with("HTTP/1.1 200 OK"), "got: {get_resp}");
+        assert!(get_resp.contains(r#""editorial""#) && get_resp.contains(r#""docs-toc""#));
+
+        // Block overwriting built-in ID
+        let bad_id = r#"{"id":"editorial","name":"Hack","archetype":"brief"}"#;
+        let bad_req = format!("POST /api/v1/page-templates HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_id}", bad_id.len());
+        let bad_resp = send_raw_http(&cfg, Arc::clone(&storage), &bad_req);
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {bad_resp}");
+
+        // Block XSS HTML/CSS inside custom page template
+        let xss_tpl = r#"{"id":"evil-layout","name":"Evil","archetype":"brief","scoped_css":"</style><script>alert(1)</script>"}"#;
+        let xss_req = format!("POST /api/v1/page-templates HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{xss_tpl}", xss_tpl.len());
+        let xss_resp = send_raw_http(&cfg, Arc::clone(&storage), &xss_req);
+        assert!(xss_resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {xss_resp}");
+
+        // Create valid custom template
+        let ok_tpl = r#"{"id":"release-note","name":"Release Note","description":"Compact changelog layout","archetype":"brief","schema_type":"Article","overrides":{"max_width_px":720,"hide_footer":true}}"#;
+        let ok_req = format!("POST /api/v1/page-templates HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_tpl}", ok_tpl.len());
+        let ok_resp = send_raw_http(&cfg, Arc::clone(&storage), &ok_req);
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+
+        // Block deleting built-in template
+        let del_bi = format!("DELETE /api/v1/page-templates?id=brief HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n");
+        let del_bi_resp = send_raw_http(&cfg, Arc::clone(&storage), &del_bi);
+        assert!(del_bi_resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {del_bi_resp}");
+
+        // Delete custom template cleanly
+        let del_ok = format!("DELETE /api/v1/page-templates?id=release-note HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n");
+        let del_ok_resp = send_raw_http(&cfg, storage, &del_ok);
+        assert!(del_ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {del_ok_resp}");
+        assert!(del_ok_resp.contains(r#""deleted":true"#));
         let _ = fs::remove_dir_all(&dir);
     }
 }

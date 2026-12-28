@@ -1,7 +1,12 @@
 use crate::blocks::{is_safe_url, Block, ContentEntry, EntryStatus, SiteLayout};
 use crate::integrations::{render_integrations_body_start, render_integrations_head, SiteIntegrations};
+use crate::page_templates::{
+    builtin_standard_template, effective_schema_type, merge_overrides, LayoutArchetype,
+    PageTemplate, SchemaOrgType,
+};
 use crate::theme::{compile_theme_css, render_font_pairing_head, CustomThemeShell, ThemeTokens};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
@@ -137,13 +142,117 @@ fn render_rich_paragraph(p: &str) -> String {
     format!("<p>{}</p>", render_inline_markdown(p))
 }
 
+fn slugify_heading_id(raw: &str, seen: &mut HashMap<String, usize>) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = base.trim_matches('-');
+    let root = if trimmed.is_empty() {
+        "section".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
+    };
+    let count = seen.entry(root.clone()).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        root
+    } else {
+        format!("{root}-{}", *count)
+    }
+}
+
+pub fn extract_toc_items(blocks: &[Block]) -> Vec<(String, String)> {
+    let mut seen = HashMap::new();
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            Block::RichText {
+                heading: Some(h),
+                heading_level: 2,
+                ..
+            } if !h.trim().is_empty() => {
+                out.push((slugify_heading_id(h, &mut seen), h.trim().to_string()));
+            }
+            Block::FeatureGrid { heading, .. }
+            | Block::Faq { heading, .. }
+            | Block::ComparisonTable { heading, .. }
+            | Block::PricingTable { heading, .. }
+                if !heading.trim().is_empty() =>
+            {
+                out.push((slugify_heading_id(heading, &mut seen), heading.trim().to_string()));
+            }
+            Block::CodeBlock {
+                heading: Some(h), ..
+            } if !h.trim().is_empty() => {
+                out.push((slugify_heading_id(h, &mut seen), h.trim().to_string()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn count_entry_words(entry: &ContentEntry) -> usize {
+    let mut words = 0usize;
+    for block in &entry.blocks {
+        match block {
+            Block::Hero { heading, subheading, .. } => {
+                words += heading.split_whitespace().count() + subheading.split_whitespace().count();
+            }
+            Block::RichText { heading, paragraphs, .. } => {
+                if let Some(h) = heading {
+                    words += h.split_whitespace().count();
+                }
+                for p in paragraphs {
+                    words += p.split_whitespace().count();
+                }
+            }
+            Block::Callout { title, body, .. } => {
+                words += title.split_whitespace().count() + body.split_whitespace().count();
+            }
+            Block::Faq { items, .. } => {
+                for it in items {
+                    words += it.question.split_whitespace().count() + it.answer.split_whitespace().count();
+                }
+            }
+            Block::CtaBanner { heading, body, .. } => {
+                words += heading.split_whitespace().count() + body.split_whitespace().count();
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
 pub fn build_json_ld(site_url: &str, site_name: &str, entry: &ContentEntry) -> Value {
+    build_json_ld_with_template(site_url, site_name, entry, SchemaOrgType::WebPage)
+}
+
+pub fn build_json_ld_with_template(
+    site_url: &str,
+    site_name: &str,
+    entry: &ContentEntry,
+    schema_type: SchemaOrgType,
+) -> Value {
     let base = site_url.trim_end_matches('/');
     let canonical = format!("{}{}", base, entry.seo.canonical_path);
+    let node_id = if schema_type.is_article_like() {
+        format!("{canonical}#article")
+    } else {
+        format!("{canonical}#webpage")
+    };
 
     let mut page_node = json!({
-        "@type": "WebPage",
-        "@id": format!("{canonical}#webpage"),
+        "@type": schema_type.as_str(),
+        "@id": node_id,
         "url": canonical,
         "name": entry.seo.title,
         "description": entry.seo.description,
@@ -151,6 +260,11 @@ pub fn build_json_ld(site_url: &str, site_name: &str, entry: &ContentEntry) -> V
         "dateModified": entry.updated_at,
         "isPartOf": { "@id": format!("{base}/#website") }
     });
+    if schema_type.is_article_like() {
+        page_node["headline"] = json!(entry.seo.title);
+        page_node["wordCount"] = json!(count_entry_words(entry));
+        page_node["mainEntityOfPage"] = json!({ "@type": "WebPage", "@id": format!("{canonical}#webpage") });
+    }
     if let Some(ref author) = entry.author {
         if !author.trim().is_empty() {
             page_node["author"] = json!({ "@type": "Person", "name": author.trim() });
@@ -202,6 +316,7 @@ pub fn render_blocks_html(blocks: &[Block]) -> String {
 
 pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentEntry]) -> String {
     let mut html = String::new();
+    let mut seen_ids = HashMap::new();
     for block in blocks {
         match block {
             Block::Hero {
@@ -257,7 +372,12 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                 if let Some(h) = heading {
                     if !h.trim().is_empty() {
                         let lvl = (*heading_level).clamp(2, 6);
-                        html.push_str(&format!("<h{lvl}>{}</h{lvl}>", escape_html(h)));
+                        if lvl == 2 {
+                            let hid = slugify_heading_id(h, &mut seen_ids);
+                            html.push_str(&format!("<h2 id=\"{hid}\">{}</h2>", escape_html(h)));
+                        } else {
+                            html.push_str(&format!("<h{lvl}>{}</h{lvl}>", escape_html(h)));
+                        }
                     }
                 }
                 for p in paragraphs {
@@ -267,8 +387,9 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
             }
             Block::FeatureGrid { heading, columns, items } => {
                 let cols = columns.unwrap_or(3).clamp(1, 4);
+                let hid = slugify_heading_id(heading, &mut seen_ids);
                 html.push_str("<section class=\"zcms-section\">");
-                html.push_str(&format!("<h2>{}</h2><div class=\"zcms-grid zcms-cols-{cols}\">", escape_html(heading)));
+                html.push_str(&format!("<h2 id=\"{hid}\">{}</h2><div class=\"zcms-grid zcms-cols-{cols}\">", escape_html(heading)));
                 for item in items {
                     html.push_str(&format!(
                         "<article class=\"zcms-card\"><h3>{}</h3><p>{}</p></article>",
@@ -279,8 +400,9 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                 html.push_str("</div></section>");
             }
             Block::Faq { heading, items } => {
+                let hid = slugify_heading_id(heading, &mut seen_ids);
                 html.push_str("<section class=\"zcms-section\">");
-                html.push_str(&format!("<h2>{}</h2>", escape_html(heading)));
+                html.push_str(&format!("<h2 id=\"{hid}\">{}</h2>", escape_html(heading)));
                 for item in items {
                     html.push_str(&format!(
                         "<details class=\"zcms-faq\"><summary>{}</summary><p>{}</p></details>",
@@ -295,8 +417,9 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                 headers,
                 rows,
             } => {
+                let hid = slugify_heading_id(heading, &mut seen_ids);
                 html.push_str("<section class=\"zcms-section\">");
-                html.push_str(&format!("<h2>{}</h2><div class=\"zcms-table-wrap\"><table class=\"zcms-table\"><thead><tr>", escape_html(heading)));
+                html.push_str(&format!("<h2 id=\"{hid}\">{}</h2><div class=\"zcms-table-wrap\"><table class=\"zcms-table\"><thead><tr>", escape_html(heading)));
                 for h in headers {
                     html.push_str(&format!("<th>{}</th>", escape_html(h)));
                 }
@@ -311,7 +434,8 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                 html.push_str("</tbody></table></div></section>");
             }
             Block::PricingTable { heading, tiers } => {
-                html.push_str(&format!("<section class=\"zcms-section\"><h2>{}</h2><div class=\"zcms-grid\">", escape_html(heading)));
+                let hid = slugify_heading_id(heading, &mut seen_ids);
+                html.push_str(&format!("<section class=\"zcms-section\"><h2 id=\"{hid}\">{}</h2><div class=\"zcms-grid\">", escape_html(heading)));
                 for tier in tiers {
                     let hi = if tier.highlighted { " zcms-card-featured" } else { "" };
                     html.push_str(&format!("<article class=\"zcms-card{hi}\">"));
@@ -347,7 +471,8 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                 html.push_str("<section class=\"zcms-section\">");
                 if let Some(h) = heading {
                     if !h.trim().is_empty() {
-                        html.push_str(&format!("<h2>{}</h2>", escape_html(h)));
+                        let hid = slugify_heading_id(h, &mut seen_ids);
+                        html.push_str(&format!("<h2 id=\"{hid}\">{}</h2>", escape_html(h)));
                     }
                 }
                 html.push_str(&format!(
@@ -860,23 +985,162 @@ pub fn render_document_html_with_shell(
     all_entries: &[ContentEntry],
     shell: &CustomThemeShell,
 ) -> String {
+    let std_tpl = builtin_standard_template();
+    render_document_html_with_template(
+        site_url,
+        site_name,
+        entry,
+        theme,
+        layout,
+        integrations,
+        all_entries,
+        shell,
+        &std_tpl,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_document_html_with_template(
+    site_url: &str,
+    site_name: &str,
+    entry: &ContentEntry,
+    theme: &ThemeTokens,
+    layout: &SiteLayout,
+    integrations: &SiteIntegrations,
+    all_entries: &[ContentEntry],
+    shell: &CustomThemeShell,
+    page_tpl: &PageTemplate,
+) -> String {
     let base = site_url.trim_end_matches('/');
     let canonical = format!("{}{}", base, entry.seo.canonical_path);
     let robots = entry.seo.robots.as_deref().unwrap_or("index, follow");
-    let json_ld = build_json_ld(site_url, site_name, entry);
+
+    let merged_ov = merge_overrides(&page_tpl.overrides, entry.layout_overrides.as_ref());
+    let mut eff_theme = theme.clone();
+    if let Some(w) = merged_ov.max_width_px {
+        eff_theme.max_width_px = w.clamp(560, 1440);
+    }
+    if let Some(ref cm) = merged_ov.color_mode {
+        if matches!(cm.as_str(), "light" | "dark" | "auto") {
+            eff_theme.color_mode = cm.clone();
+        }
+    }
+    if let Some(ref ts) = merged_ov.type_scale {
+        if matches!(ts.as_str(), "compact" | "balanced" | "editorial") {
+            eff_theme.type_scale = ts.clone();
+        }
+    }
+
+    let schema_type = effective_schema_type(page_tpl, &merged_ov);
+    let json_ld = build_json_ld_with_template(site_url, site_name, entry, schema_type);
     let json_ld_str = serde_json::to_string(&json_ld).unwrap_or_else(|_| "{}".to_string());
-    let theme_css = compile_theme_css(theme);
-    let body = render_blocks_html_with_entries(&entry.blocks, all_entries);
+    let theme_css = compile_theme_css(&eff_theme);
+
+    let has_hero = entry.blocks.iter().any(|b| matches!(b, Block::Hero { .. }));
+    let raw_blocks_html = render_blocks_html_with_entries(&entry.blocks, all_entries);
+
+    let pub_date = entry.published_at.split('T').next().unwrap_or(&entry.published_at);
+    let word_count = count_entry_words(entry);
+    let read_mins = (word_count / 200).max(1);
+    let implicit_header = if !has_hero && page_tpl.archetype.supports_implicit_h1() {
+        let mut meta_parts = Vec::new();
+        if let Some(ref author) = entry.author {
+            if !author.trim().is_empty() {
+                meta_parts.push(format!("<span>{}</span>", escape_html(author.trim())));
+            }
+        }
+        if !pub_date.trim().is_empty() {
+            meta_parts.push(format!(
+                "<time datetime=\"{}\">{}</time>",
+                escape_html(pub_date),
+                escape_html(pub_date)
+            ));
+        }
+        if matches!(page_tpl.archetype, LayoutArchetype::Editorial | LayoutArchetype::Feature) {
+            meta_parts.push(format!("<span>{read_mins} min read</span>"));
+        }
+        let meta_html = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"zcms-doc-meta\">{}</div>", meta_parts.join(" · "))
+        };
+        let lead_html = match page_tpl.archetype {
+            LayoutArchetype::DocsToc | LayoutArchetype::Editorial | LayoutArchetype::Feature => {
+                let lead_src = entry
+                    .excerpt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&entry.seo.description);
+                format!("<p class=\"zcms-doc-lead\">{}</p>", escape_html(lead_src))
+            }
+            _ => String::new(),
+        };
+        let badge_html = match page_tpl.archetype {
+            LayoutArchetype::DocsToc => format!(
+                "<span class=\"zcms-pill\">{}</span>",
+                escape_html(&entry.collection)
+            ),
+            LayoutArchetype::Brief => "<span class=\"zcms-pill\">Note</span>".to_string(),
+            _ => String::new(),
+        };
+        format!(
+            "<header class=\"zcms-doc-header zcms-doc-header-{}\">{badge_html}<h1>{}</h1>{meta_html}{lead_html}</header>",
+            page_tpl.archetype.as_str(),
+            escape_html(&entry.seo.title)
+        )
+    } else {
+        String::new()
+    };
+
+    let main_inner = match page_tpl.archetype {
+        LayoutArchetype::DocsToc => {
+            let toc_items = extract_toc_items(&entry.blocks);
+            if !toc_items.is_empty() {
+                let links: String = toc_items
+                    .iter()
+                    .map(|(id, label)| {
+                        format!(
+                            "<li><a href=\"#{}\">{}</a></li>",
+                            escape_html(id),
+                            escape_html(label)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<div class=\"zcms-docs-layout\"><aside class=\"zcms-toc\" aria-label=\"On This Page\"><strong>On This Page</strong><nav><ul>{links}</ul></nav></aside><article class=\"zcms-docs-body\">{implicit_header}{raw_blocks_html}</article></div>"
+                )
+            } else {
+                format!("<article class=\"zcms-docs-body\">{implicit_header}{raw_blocks_html}</article>")
+            }
+        }
+        LayoutArchetype::Editorial | LayoutArchetype::Brief | LayoutArchetype::Feature => {
+            format!("<article class=\"zcms-article-body\">{implicit_header}{raw_blocks_html}</article>")
+        }
+        LayoutArchetype::Standard | LayoutArchetype::Landing => raw_blocks_html,
+    };
+
     let default_header = render_site_header(layout);
     let default_footer = render_site_footer(layout);
-    let header_html = if shell.enabled && !shell.custom_header_html.trim().is_empty() {
+    let header_html = if merged_ov.hide_header == Some(true) {
+        String::new()
+    } else if !page_tpl.wrapper_header_html.trim().is_empty() {
+        sanitize_custom_shell_html(&page_tpl.wrapper_header_html)
+            .replace("{{site_name}}", &escape_html(site_name))
+            .replace("{{title}}", &escape_html(&entry.seo.title))
+    } else if shell.enabled && !shell.custom_header_html.trim().is_empty() {
         sanitize_custom_shell_html(&shell.custom_header_html)
             .replace("{{site_name}}", &escape_html(site_name))
             .replace("{{title}}", &escape_html(&entry.seo.title))
     } else {
         default_header
     };
-    let footer_html = if shell.enabled && !shell.custom_footer_html.trim().is_empty() {
+    let footer_html = if merged_ov.hide_footer == Some(true) {
+        String::new()
+    } else if !page_tpl.wrapper_footer_html.trim().is_empty() {
+        sanitize_custom_shell_html(&page_tpl.wrapper_footer_html)
+            .replace("{{site_name}}", &escape_html(site_name))
+            .replace("{{title}}", &escape_html(&entry.seo.title))
+    } else if shell.enabled && !shell.custom_footer_html.trim().is_empty() {
         sanitize_custom_shell_html(&shell.custom_footer_html)
             .replace("{{site_name}}", &escape_html(site_name))
             .replace("{{title}}", &escape_html(&entry.seo.title))
@@ -925,7 +1189,11 @@ pub fn render_document_html_with_shell(
         safe_custom_css.push('\n');
         safe_custom_css.push_str(&sanitize_custom_css_defense_in_depth(&shell.custom_css));
     }
-    extra_head.push_str(&render_font_pairing_head(theme));
+    if !page_tpl.scoped_css.trim().is_empty() {
+        safe_custom_css.push('\n');
+        safe_custom_css.push_str(&sanitize_custom_css_defense_in_depth(&page_tpl.scoped_css));
+    }
+    extra_head.push_str(&render_font_pairing_head(&eff_theme));
     let page_lang = if entry.locale.trim().is_empty() {
         "en"
     } else {
@@ -963,9 +1231,15 @@ pub fn render_document_html_with_shell(
     }
     extra_head.push_str(&render_integrations_head(integrations));
     let body_start = render_integrations_body_start(integrations);
+    let safe_tpl_cls = page_tpl
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>();
+    let body_cls = format!("zcms-arch-{} zcms-tpl-{safe_tpl_cls}", page_tpl.archetype.as_str());
 
     format!(
-        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<meta name=\"robots\" content=\"{}\">\n<link rel=\"canonical\" href=\"{}\">\n<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n<meta property=\"og:url\" content=\"{}\">\n{}<script type=\"application/ld+json\">{}</script>\n<style>\n{}*{{box-sizing:border-box}}body{{margin:0;background:var(--zcms-bg);color:var(--zcms-text);font-family:var(--zcms-font-sans);font-size:var(--zcms-base-size,16px);line-height:1.68}}img,video{{max-width:100%;height:auto}}a{{color:var(--zcms-accent)}}.zcms-site-header,.zcms-site-footer{{background:var(--zcms-card);border-bottom:1px solid var(--zcms-border)}}.zcms-site-footer{{border-bottom:none;border-top:1px solid var(--zcms-border);margin-top:3rem}}.zcms-site-header-inner,.zcms-site-footer-inner,main{{max-width:var(--zcms-max-w);margin:0 auto;padding:1rem 1.25rem}}.zcms-site-header-inner,.zcms-site-footer-inner{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-header-centered .zcms-site-header-inner{{flex-direction:column;text-align:center}}.zcms-site-brand{{display:inline-flex;align-items:center;gap:.5rem;font-weight:700;text-decoration:none;color:var(--zcms-text)}}.zcms-site-nav{{display:flex;gap:1rem;flex-wrap:wrap}}.zcms-site-nav a{{text-decoration:none;color:var(--zcms-muted);font-weight:600}}main{{padding:var(--zcms-sec-pad,2.25rem) 1.25rem}}.zcms-section{{margin-bottom:var(--zcms-sec-pad,2.25rem)}}h1,h2,h3{{font-family:var(--zcms-font-heading);font-weight:var(--zcms-h-weight,700);line-height:1.25}}.zcms-hero-center{{text-align:center}}.zcms-hero-split{{display:grid;grid-template-columns:1.2fr 1fr;gap:1.5rem;align-items:center}}.zcms-btn{{display:inline-block;padding:.65rem 1.15rem;text-decoration:none;border-radius:var(--zcms-btn-radius,var(--zcms-radius));font-weight:600}}.zcms-grid,.zcms-gallery{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}}.zcms-cols-2{{grid-template-columns:repeat(2,minmax(0,1fr))}}.zcms-cols-3{{grid-template-columns:repeat(3,minmax(0,1fr))}}.zcms-cols-4{{grid-template-columns:repeat(4,minmax(0,1fr))}}.zcms-card{{background:var(--zcms-card);border-radius:var(--zcms-radius);padding:1.15rem}}.zcms-card-featured{{border:2px solid var(--zcms-accent)}}.zcms-pill{{display:inline-block;font-size:.75rem;font-weight:700;padding:.2rem .55rem;border-radius:999px;background:#e0e7ff;color:var(--zcms-accent)}}.zcms-price strong{{font-size:1.6rem}}.zcms-list-plain{{list-style:none;padding:0;margin:.75rem 0 1rem;display:grid;gap:.35rem}}.zcms-table-wrap{{overflow-x:auto}}.zcms-table{{width:100%;border-collapse:collapse}}.zcms-table th,.zcms-table td{{border:1px solid var(--zcms-border);padding:.55rem;text-align:left}}.zcms-code{{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:var(--zcms-radius);overflow-x:auto}}.zcms-callout{{padding:1rem;border-radius:var(--zcms-radius);border-left:4px solid var(--zcms-accent);background:var(--zcms-card);margin:1rem 0}}.zcms-callout-tip{{border-left-color:#15803d}}.zcms-callout-warning{{border-left-color:#b45309}}.zcms-quote{{border-left:3px solid var(--zcms-border);margin:1rem 0;padding:.25rem 1rem;color:var(--zcms-muted)}}.zcms-video{{margin:0}}.zcms-video video,.zcms-video iframe{{width:100%;border-radius:var(--zcms-radius);border:none;display:block}}.zcms-video-ratio{{position:relative;padding-top:56.25%}}.zcms-video-ratio iframe{{position:absolute;inset:0;width:100%;height:100%}}.zcms-gallery-item{{margin:0}}.zcms-gallery-item img{{width:100%;object-fit:cover;border-radius:var(--zcms-radius);display:block}}.zcms-aspect-16x9 img{{aspect-ratio:16/9}}.zcms-aspect-4x3 img{{aspect-ratio:4/3}}.zcms-aspect-1x1 img{{aspect-ratio:1/1}}.zcms-file-card{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}@media(max-width:720px){{.zcms-hero-split,.zcms-cols-2,.zcms-cols-3,.zcms-cols-4{{grid-template-columns:1fr}}}}\n{}\n</style>\n</head>\n<body>\n{}{}\n<main>{}</main>\n{}\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<meta name=\"robots\" content=\"{}\">\n<link rel=\"canonical\" href=\"{}\">\n<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n<meta property=\"og:url\" content=\"{}\">\n{}<script type=\"application/ld+json\">{}</script>\n<style>\n{}*{{box-sizing:border-box}}body{{margin:0;background:var(--zcms-bg);color:var(--zcms-text);font-family:var(--zcms-font-sans);font-size:var(--zcms-base-size,16px);line-height:1.68}}img,video{{max-width:100%;height:auto}}a{{color:var(--zcms-accent)}}.zcms-site-header,.zcms-site-footer{{background:var(--zcms-card);border-bottom:1px solid var(--zcms-border)}}.zcms-site-footer{{border-bottom:none;border-top:1px solid var(--zcms-border);margin-top:3rem}}.zcms-site-header-inner,.zcms-site-footer-inner,main{{max-width:var(--zcms-max-w);margin:0 auto;padding:1rem 1.25rem}}.zcms-site-header-inner,.zcms-site-footer-inner{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-header-centered .zcms-site-header-inner{{flex-direction:column;text-align:center}}.zcms-site-brand{{display:inline-flex;align-items:center;gap:.5rem;font-weight:700;text-decoration:none;color:var(--zcms-text)}}.zcms-site-nav{{display:flex;gap:1rem;flex-wrap:wrap}}.zcms-site-nav a{{text-decoration:none;color:var(--zcms-muted);font-weight:600}}main{{padding:var(--zcms-sec-pad,2.25rem) 1.25rem}}.zcms-section{{margin-bottom:var(--zcms-sec-pad,2.25rem)}}h1,h2,h3{{font-family:var(--zcms-font-heading);font-weight:var(--zcms-h-weight,700);line-height:1.25;scroll-margin-top:1.5rem}}.zcms-doc-header{{margin-bottom:2rem;padding-bottom:1.25rem;border-bottom:1px solid var(--zcms-border)}}.zcms-doc-header h1{{margin:.4rem 0 .6rem;font-size:clamp(1.75rem,3.2vw,2.35rem)}}.zcms-doc-header-brief{{padding-bottom:.85rem;margin-bottom:1.35rem}}.zcms-doc-header-brief h1{{font-size:clamp(1.5rem,2.4vw,1.95rem)}}.zcms-doc-meta{{font-size:.9rem;color:var(--zcms-muted);margin-bottom:.65rem}}.zcms-doc-lead{{font-size:1.1rem;color:var(--zcms-muted);margin:0}}.zcms-docs-layout{{display:grid;grid-template-columns:220px minmax(0,1fr);gap:2.25rem;align-items:start}}.zcms-toc{{position:sticky;top:1.5rem;font-size:.9rem;border-right:1px solid var(--zcms-border);padding-right:1rem}}.zcms-toc strong{{display:block;font-size:.78rem;text-transform:uppercase;letter-spacing:.05em;color:var(--zcms-muted);margin-bottom:.6rem}}.zcms-toc ul{{list-style:none;padding:0;margin:0;display:grid;gap:.4rem}}.zcms-toc a{{text-decoration:none;color:var(--zcms-muted);font-weight:500}}.zcms-toc a:hover{{color:var(--zcms-accent)}}.zcms-arch-feature .zcms-article-body{{font-size:1.06rem}}.zcms-arch-landing main{{padding-top:1.5rem}}.zcms-hero-center{{text-align:center}}.zcms-hero-split{{display:grid;grid-template-columns:1.2fr 1fr;gap:1.5rem;align-items:center}}.zcms-btn{{display:inline-block;padding:.65rem 1.15rem;text-decoration:none;border-radius:var(--zcms-btn-radius,var(--zcms-radius));font-weight:600}}.zcms-grid,.zcms-gallery{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}}.zcms-cols-2{{grid-template-columns:repeat(2,minmax(0,1fr))}}.zcms-cols-3{{grid-template-columns:repeat(3,minmax(0,1fr))}}.zcms-cols-4{{grid-template-columns:repeat(4,minmax(0,1fr))}}.zcms-card{{background:var(--zcms-card);border-radius:var(--zcms-radius);padding:1.15rem}}.zcms-card-featured{{border:2px solid var(--zcms-accent)}}.zcms-pill{{display:inline-block;font-size:.75rem;font-weight:700;padding:.2rem .55rem;border-radius:999px;background:#e0e7ff;color:var(--zcms-accent)}}.zcms-price strong{{font-size:1.6rem}}.zcms-list-plain{{list-style:none;padding:0;margin:.75rem 0 1rem;display:grid;gap:.35rem}}.zcms-table-wrap{{overflow-x:auto}}.zcms-table{{width:100%;border-collapse:collapse}}.zcms-table th,.zcms-table td{{border:1px solid var(--zcms-border);padding:.55rem;text-align:left}}.zcms-code{{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:var(--zcms-radius);overflow-x:auto}}.zcms-callout{{padding:1rem;border-radius:var(--zcms-radius);border-left:4px solid var(--zcms-accent);background:var(--zcms-card);margin:1rem 0}}.zcms-callout-tip{{border-left-color:#15803d}}.zcms-callout-warning{{border-left-color:#b45309}}.zcms-quote{{border-left:3px solid var(--zcms-border);margin:1rem 0;padding:.25rem 1rem;color:var(--zcms-muted)}}.zcms-video{{margin:0}}.zcms-video video,.zcms-video iframe{{width:100%;border-radius:var(--zcms-radius);border:none;display:block}}.zcms-video-ratio{{position:relative;padding-top:56.25%}}.zcms-video-ratio iframe{{position:absolute;inset:0;width:100%;height:100%}}.zcms-gallery-item{{margin:0}}.zcms-gallery-item img{{width:100%;object-fit:cover;border-radius:var(--zcms-radius);display:block}}.zcms-aspect-16x9 img{{aspect-ratio:16/9}}.zcms-aspect-4x3 img{{aspect-ratio:4/3}}.zcms-aspect-1x1 img{{aspect-ratio:1/1}}.zcms-file-card{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}@media(max-width:900px){{.zcms-docs-layout{{grid-template-columns:1fr}}.zcms-toc{{position:static;border-right:none;border-bottom:1px solid var(--zcms-border);padding:0 0 1rem;margin-bottom:1rem}}}}@media(max-width:720px){{.zcms-hero-split,.zcms-cols-2,.zcms-cols-3,.zcms-cols-4{{grid-template-columns:1fr}}}}\n{}\n</style>\n</head>\n<body class=\"{}\">\n{}{}\n<main>{}</main>\n{}\n</body>\n</html>\n",
         escape_html(page_lang),
         escape_html(&entry.seo.title),
         escape_html(&entry.seo.description),
@@ -978,9 +1252,10 @@ pub fn render_document_html_with_shell(
         json_ld_str.replace('<', "\\u003c").replace('>', "\\u003e"),
         theme_css,
         safe_custom_css,
+        body_cls,
         body_start,
         header_html,
-        body,
+        main_inner,
         footer_html
     )
 }
@@ -993,6 +1268,9 @@ pub fn render_entry_markdown(entry: &ContentEntry) -> String {
         entry.seo.canonical_path,
         entry.updated_at
     );
+    if !entry.blocks.iter().any(|b| matches!(b, Block::Hero { .. })) {
+        md.push_str(&format!("# {}\n\n", entry.seo.title));
+    }
     for block in &entry.blocks {
         match block {
             Block::Hero { heading, subheading, .. } => {

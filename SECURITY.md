@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` | Yes       |
+| `1.0.x` | Yes       |
+| `0.1.x` | Security fixes only |
 
 ## Reporting a Vulnerability
 
@@ -50,3 +51,4 @@ ZeeML CMS is designed to bind to `127.0.0.1:5090` behind a TLS-terminating rever
 - **HTML & redirect hygiene:** Strict allowlist HTML sanitizer strips `<script>`, event handlers, and `javascript:` / `vbscript:` / `data:` URLs; redirect targets strip `\r`, `\n`, and `\0` to prevent CRLF header injection.
 - **SSRF protection:** Webhook delivery and remote media ingestion block loopback, RFC 1918 private ranges, link-local metadata endpoints (`169.254.169.254`), and IPv6 ULA/loopback addresses.
 - **Resource bounds:** Strict header line limits (`414`/`431`), pre-auth body size caps (`413`), concurrency cap (`503`), socket timeouts, and O(1) RAM HTTP `206`/`416` media streaming.
+- **Sidecar & template isolation (`1.0.0`):** Optional AI/TTS URLs (`ZEEML_AI_URL`, `ZEEML_TTS_URL`) and Bearer keys are strictly env-only (never editable in the Admin UI), bounded by response size caps (`2 MB` AI JSON, `24 MB` TTS JSON), and gated by a concurrency semaphore (`ZEEML_AI_MAX_CONCURRENT`, returning `429 Retry-After: 3` so SSR traffic never stalls). Custom `PageTemplate` CSS and wrapper HTML pass the same strict allowlist sanitizers and reject built-in ID overwrites/deletions.

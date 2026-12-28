@@ -1,7 +1,10 @@
 use crate::blocks::{Block, ContentEntry, EntryStatus, SiteLayout};
+use crate::integrations::SiteIntegrations;
 use crate::linter::{audit_entry, AuditReport};
-use crate::render::render_document_html_with_context;
-use crate::theme::ThemeTokens;
+use crate::page_templates::{resolve_effective_template, PageTemplate};
+use crate::render::render_document_html_with_template;
+use crate::schemas::ContentTypeSchema;
+use crate::theme::{CustomThemeShell, ThemeTokens};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +39,16 @@ pub struct PageHealthRow {
     pub is_orphan: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StructuralMonotonyWarning {
+    pub collection: String,
+    pub published_count: usize,
+    pub dominant_signature: String,
+    pub dominant_count: usize,
+    pub dominant_pct: u8,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteHealthReport {
     pub overall_score: u8,
@@ -45,7 +58,29 @@ pub struct SiteHealthReport {
     pub redirect_chains: Vec<RedirectChain>,
     pub duplicate_titles: Vec<String>,
     pub duplicate_descriptions: Vec<String>,
+    #[serde(default)]
+    pub monotony_warnings: Vec<StructuralMonotonyWarning>,
     pub pages: Vec<PageHealthRow>,
+}
+
+fn block_type_name(b: &Block) -> &'static str {
+    match b {
+        Block::Hero { .. } => "hero",
+        Block::RichText { .. } => "rich_text",
+        Block::FeatureGrid { .. } => "feature_grid",
+        Block::Faq { .. } => "faq",
+        Block::ComparisonTable { .. } => "comparison_table",
+        Block::PricingTable { .. } => "pricing_table",
+        Block::CodeBlock { .. } => "code_block",
+        Block::Callout { .. } => "callout",
+        Block::PostList { .. } => "post_list",
+        Block::MediaFigure { .. } => "media_figure",
+        Block::CtaBanner { .. } => "cta_banner",
+        Block::AudioEmbed { .. } => "audio_embed",
+        Block::VideoEmbed { .. } => "video_embed",
+        Block::ImageGallery { .. } => "image_gallery",
+        Block::FileDownload { .. } => "file_download",
+    }
 }
 
 /// Extracts internal relative paths (`/foo`, `/bar`) referenced by an entry's blocks.
@@ -129,6 +164,29 @@ pub fn analyze_site_health_with_layout(
     theme: &ThemeTokens,
     layout: &SiteLayout,
 ) -> SiteHealthReport {
+    analyze_site_health_with_templates(
+        site_url,
+        site_name,
+        entries,
+        redirects,
+        theme,
+        layout,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_site_health_with_templates(
+    site_url: &str,
+    site_name: &str,
+    entries: &[ContentEntry],
+    redirects: &[RedirectInfo],
+    theme: &ThemeTokens,
+    layout: &SiteLayout,
+    schemas: &[ContentTypeSchema],
+    custom_templates: &[PageTemplate],
+) -> SiteHealthReport {
     let published: Vec<&ContentEntry> = entries
         .iter()
         .filter(|e| e.status == EntryStatus::Published)
@@ -156,6 +214,11 @@ pub fn analyze_site_health_with_layout(
         *inbound_counts.entry(target.clone()).or_insert(0) += 1;
     }
 
+    let mut coll_signatures: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut coll_counts: HashMap<String, usize> = HashMap::new();
+    let default_integrations = SiteIntegrations::default();
+    let default_shell = CustomThemeShell::default();
+
     for entry in &published {
         *title_counts
             .entry(entry.seo.title.trim().to_ascii_lowercase())
@@ -164,7 +227,35 @@ pub fn analyze_site_health_with_layout(
             .entry(entry.seo.description.trim().to_ascii_lowercase())
             .or_insert(0) += 1;
 
-        let html = render_document_html_with_context(site_url, site_name, entry, theme, layout, entries);
+        let eff_tpl = resolve_effective_template(entry, schemas, custom_templates);
+        let sig = format!(
+            "[{}] {}",
+            eff_tpl.id,
+            entry
+                .blocks
+                .iter()
+                .map(block_type_name)
+                .collect::<Vec<_>>()
+                .join(" > ")
+        );
+        *coll_counts.entry(entry.collection.clone()).or_insert(0) += 1;
+        *coll_signatures
+            .entry(entry.collection.clone())
+            .or_default()
+            .entry(sig)
+            .or_insert(0) += 1;
+
+        let html = render_document_html_with_template(
+            site_url,
+            site_name,
+            entry,
+            theme,
+            layout,
+            &default_integrations,
+            entries,
+            &default_shell,
+            &eff_tpl,
+        );
         audits.insert(entry.slug.clone(), audit_entry(entry, &html));
 
         let links = extract_internal_links(entry);
@@ -266,6 +357,32 @@ pub fn analyze_site_health_with_layout(
         .saturating_add(duplicate_titles.len() as u8 * 7)
         .min(50);
 
+    // Non-penalizing structural monotony advisory (>= 8 published posts & > 85% identical layout+block signature)
+    let mut monotony_warnings = Vec::new();
+    for (collection, total) in &coll_counts {
+        if *total < 8 {
+            continue;
+        }
+        if let Some(sig_map) = coll_signatures.get(collection) {
+            if let Some((dom_sig, dom_count)) = sig_map.iter().max_by_key(|(_, c)| *c) {
+                let pct = ((*dom_count * 100) / *total) as u8;
+                if pct > 85 {
+                    monotony_warnings.push(StructuralMonotonyWarning {
+                        collection: collection.clone(),
+                        published_count: *total,
+                        dominant_signature: dom_sig.clone(),
+                        dominant_count: *dom_count,
+                        dominant_pct: pct,
+                        message: format!(
+                            "{dom_count} of {total} published entries ({pct}%) in '{collection}' share the exact same layout and block sequence ({dom_sig}). Vary layouts where topics differ."
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    monotony_warnings.sort_by(|a, b| a.collection.cmp(&b.collection));
+
     SiteHealthReport {
         overall_score: base_avg.saturating_sub(graph_penalty),
         total_published: published.len(),
@@ -274,6 +391,7 @@ pub fn analyze_site_health_with_layout(
         redirect_chains,
         duplicate_titles,
         duplicate_descriptions,
+        monotony_warnings,
         pages,
     }
 }
@@ -307,6 +425,8 @@ mod tests {
             review_stage: None,
             review_note: None,
             custom_fields: Default::default(),
+            template_id: None,
+            layout_overrides: None,
             blocks: vec![Block::Hero {
                 heading: format!("Heading for {slug}"),
                 subheading: "Subheading copy.".to_string(),
@@ -337,5 +457,22 @@ mod tests {
         assert_eq!(report.broken_internal_links[0].target_path, "/missing-page");
         assert_eq!(report.redirect_chains.len(), 1);
         assert_eq!(report.duplicate_titles.len(), 1);
+    }
+
+    #[test]
+    fn emits_structural_monotony_advisory_above_threshold_without_penalty() {
+        let mut entries = Vec::new();
+        for i in 0..8 {
+            entries.push(make_entry(&format!("/p-{i}"), &format!("Unique Page Title {i} — ZeeML"), None));
+        }
+        let report = analyze_site_health("https://example.com", "ZeeML", &entries, &[], &ThemeTokens::default());
+        assert_eq!(report.monotony_warnings.len(), 1);
+        assert_eq!(report.monotony_warnings[0].dominant_pct, 100);
+
+        // Vary 2 of 8 -> 75% (below 85%) -> quiet
+        entries[0].template_id = Some("editorial".to_string());
+        entries[1].template_id = Some("brief".to_string());
+        let varied = analyze_site_health("https://example.com", "ZeeML", &entries, &[], &ThemeTokens::default());
+        assert!(varied.monotony_warnings.is_empty());
     }
 }

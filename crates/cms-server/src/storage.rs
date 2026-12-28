@@ -11,9 +11,9 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
-    validate_component_schema, validate_entry, validate_schema, Block, ComponentSchema,
-    ContentEntry, ContentTypeSchema, CustomThemeShell, EntryStatus, SeoMeta, SiteIntegrations,
-    SiteLayout, StarterTemplate, ThemeTokens,
+    is_builtin_page_template_id, validate_component_schema, validate_entry, validate_page_template,
+    validate_schema, Block, ComponentSchema, ContentEntry, ContentTypeSchema, CustomThemeShell,
+    EntryStatus, PageTemplate, SeoMeta, SiteIntegrations, SiteLayout, StarterTemplate, ThemeTokens,
 };
 
 const ENTRIES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("entries");
@@ -22,6 +22,7 @@ const REDIRECTS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("redir
 const MEDIA_TABLE: TableDefinition<&str, &str> = TableDefinition::new("media");
 const SETTINGS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("settings");
 const CUSTOM_TEMPLATES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("custom_templates");
+const PAGE_TEMPLATES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("page_templates");
 const WEBHOOKS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("webhooks");
 const WEBHOOK_DELIVERIES_TABLE: TableDefinition<u64, &str> = TableDefinition::new("webhook_deliveries");
 const FORMS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("form_submissions");
@@ -464,6 +465,8 @@ impl CmsStorage {
                     review_stage: Some("published".to_string()),
                     review_note: None,
                     custom_fields: Default::default(),
+                    template_id: None,
+                    layout_overrides: None,
                     blocks: vec![
                         Block::Hero {
                             heading: "Welcome to ZeeML CMS".to_string(),
@@ -494,6 +497,7 @@ impl CmsStorage {
             let _ = w.open_table(REDIRECTS_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(MEDIA_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(CUSTOM_TEMPLATES_TABLE).map_err(|e| e.to_string())?;
+            let _ = w.open_table(PAGE_TEMPLATES_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(WEBHOOKS_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(WEBHOOK_DELIVERIES_TABLE).map_err(|e| e.to_string())?;
             let _ = w.open_table(FORMS_TABLE).map_err(|e| e.to_string())?;
@@ -1740,6 +1744,59 @@ impl CmsStorage {
         Ok(existed)
     }
 
+    pub fn list_page_templates(&self) -> Result<Vec<PageTemplate>, String> {
+        let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(PAGE_TEMPLATES_TABLE).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(|e| e.to_string())? {
+            let (_, val) = item.map_err(|e| e.to_string())?;
+            if let Ok(mut tpl) = serde_json::from_str::<PageTemplate>(val.value()) {
+                tpl.is_builtin = false;
+                out.push(tpl);
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub fn put_page_template(&self, tpl: &PageTemplate) -> Result<(), String> {
+        let id = tpl.id.trim();
+        if is_builtin_page_template_id(id) {
+            return Err(format!("Cannot overwrite built-in layout template '{id}'. Choose a custom ID."));
+        }
+        if let Err(errs) = validate_page_template(tpl) {
+            return Err(errs.join("; "));
+        }
+        let mut clean = tpl.clone();
+        clean.id = id.to_string();
+        clean.is_builtin = false;
+        let serialized = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(PAGE_TEMPLATES_TABLE).map_err(|e| e.to_string())?;
+            table
+                .insert(id, serialized.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_page_template(&self, id: &str) -> Result<bool, String> {
+        let clean = id.trim();
+        if is_builtin_page_template_id(clean) {
+            return Err(format!("Cannot delete built-in layout template '{clean}'."));
+        }
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        let existed;
+        {
+            let mut table = w.open_table(PAGE_TEMPLATES_TABLE).map_err(|e| e.to_string())?;
+            existed = table.remove(clean).map_err(|e| e.to_string())?.is_some();
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(existed)
+    }
+
     pub fn get_entry_by_slug(&self, slug: &str) -> Result<Option<ContentEntry>, String> {
         let r = self.cms_db.begin_read().map_err(|e| e.to_string())?;
         let table = r.open_table(ENTRIES_TABLE).map_err(|e| e.to_string())?;
@@ -2468,6 +2525,7 @@ mod tests {
             display_name: "Authors".to_string(),
             description: "Editorial writers".to_string(),
             is_single_type: false,
+            default_template_id: None,
             fields: vec![zeeml_cms_core::SchemaField {
                 name: "bio".to_string(),
                 label: "Bio".to_string(),

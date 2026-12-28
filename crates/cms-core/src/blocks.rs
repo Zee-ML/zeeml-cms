@@ -269,6 +269,10 @@ pub struct ContentEntry {
     pub review_note: Option<String>,
     #[serde(default)]
     pub custom_fields: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub layout_overrides: Option<crate::page_templates::LayoutOverrides>,
     pub blocks: Vec<Block>,
     pub published_at: String,
     pub updated_at: String,
@@ -370,6 +374,12 @@ pub fn validate_entry(entry: &ContentEntry) -> Result<(), Vec<String>> {
         if !og.trim().is_empty() && !is_safe_url(og) {
             errors.push(format!("seo.og_image: unsafe url '{og}'"));
         }
+    }
+    if let Some(ref ov) = entry.layout_overrides {
+        errors.extend(crate::page_templates::validate_layout_overrides(
+            ov,
+            "layout_overrides.",
+        ));
     }
     for (idx, block) in entry.blocks.iter().enumerate() {
         match block {

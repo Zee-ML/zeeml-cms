@@ -550,7 +550,7 @@ pub fn run_preflight_check(
     let mut container_instructions = None;
     if runtime_mode == "container" {
         container_instructions = Some(format!(
-            "docker pull zeeml/cms:v{target_ver} && docker restart zeeml-cms"
+            "docker pull ghcr.io/zee-ml/zeeml-cms:v{target_ver} && docker restart zeeml-cms"
         ));
         conflicts.push(UpgradeConflict {
             id: "runtime_container".to_string(),
@@ -650,7 +650,8 @@ pub fn create_upgrade_snapshot(
         "custom_theme_shell": storage.get_custom_theme_shell().unwrap_or_default(),
         "site_layout": storage.get_site_layout().unwrap_or_default(),
         "redirects": storage.list_redirects().unwrap_or_default(),
-        "custom_templates": storage.list_custom_templates().unwrap_or_default()
+        "custom_templates": storage.list_custom_templates().unwrap_or_default(),
+        "page_templates": storage.list_page_templates().unwrap_or_default()
     });
     let bundle_bytes = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
     let bundle_path = snap_dir.join("snapshot_bundle.json");
@@ -752,6 +753,13 @@ pub fn rollback_to_snapshot(
         if let Some(l_val) = v.get("site_layout") {
             if let Ok(l) = serde_json::from_value::<zeeml_cms_core::SiteLayout>(l_val.clone()) {
                 let _ = storage.set_site_layout(&l);
+            }
+        }
+        if let Some(arr) = v.get("page_templates").and_then(|a| a.as_array()) {
+            for item in arr {
+                if let Ok(tpl) = serde_json::from_value::<zeeml_cms_core::PageTemplate>(item.clone()) {
+                    let _ = storage.put_page_template(&tpl);
+                }
             }
         }
     }
@@ -1104,6 +1112,7 @@ mod tests {
             display_name: "Articles".to_string(),
             description: "Test".to_string(),
             is_single_type: false,
+            default_template_id: None,
             fields: vec![SchemaField {
                 name: "internal_rank".to_string(),
                 label: "Internal Rank".to_string(),
@@ -1127,7 +1136,7 @@ mod tests {
         shell.custom_css = ".zcms-legacy-card { padding: 12px; }".to_string();
         store.set_custom_theme_shell(&shell).unwrap();
 
-        let rel = sample_release("0.2.0");
+        let rel = sample_release("2.0.0");
         let report = run_preflight_check(&store, &rel, "stable");
         assert!(report.upgrade_available);
         assert!(report.conflicts.iter().any(|c| c.category == "schema_collision"));
@@ -1187,6 +1196,51 @@ mod tests {
         // Simulating a newer DB (v99) opened by an older binary returns a clear error
         store.set_db_schema_version(99).unwrap();
         assert!(run_boot_migration_guard(&tmp, &store).is_err());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_and_rollback_preserves_page_templates() {
+        let tmp = std::env::temp_dir().join(format!("zeeml_cms_snap_pt_{}", now_epoch_sec()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = CmsStorage::open(&tmp).unwrap();
+
+        let tpl = zeeml_cms_core::PageTemplate {
+            id: "changelog-brief".to_string(),
+            name: "Changelog Brief".to_string(),
+            description: "Minimal release note layout".to_string(),
+            archetype: zeeml_cms_core::LayoutArchetype::Brief,
+            schema_type: Some(zeeml_cms_core::SchemaOrgType::Article),
+            overrides: zeeml_cms_core::LayoutOverrides {
+                max_width_px: Some(720),
+                ..Default::default()
+            },
+            starter_blocks: vec![],
+            scoped_css: ".zcms-tpl-changelog-brief { letter-spacing: -0.01em; }".to_string(),
+            wrapper_header_html: String::new(),
+            wrapper_footer_html: String::new(),
+            is_builtin: false,
+        };
+        store.put_page_template(&tpl).unwrap();
+
+        let snap = create_upgrade_snapshot(&tmp, &store, "1.0.0", "1.0.1", 1, "owner").unwrap();
+        let bundle_raw = fs::read_to_string(
+            snapshots_root(&tmp).join(&snap.id).join("snapshot_bundle.json"),
+        )
+        .unwrap();
+        assert!(bundle_raw.contains("\"page_templates\""));
+        assert!(bundle_raw.contains("changelog-brief"));
+
+        assert!(store.delete_page_template("changelog-brief").unwrap());
+        assert!(store.list_page_templates().unwrap().is_empty());
+
+        rollback_to_snapshot(&tmp, &store, &snap.id).unwrap();
+        let restored = store.list_page_templates().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, "changelog-brief");
+        assert_eq!(restored[0].name, "Changelog Brief");
 
         drop(store);
         let _ = fs::remove_dir_all(&tmp);

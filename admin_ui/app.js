@@ -49,6 +49,7 @@ const state = {
   theme: null,
   layout: null,
   templates: [],
+  pageTemplates: { built_in: [], custom: [], all: [] },
   media: [],
   redirects: [],
   integrations: null,
@@ -79,6 +80,10 @@ const state = {
   wizardGoal: 'saas',
   wizardTheme: { ...VIBE_PRESETS[0], name: 'editorial-navy' },
   previewMode: 'html',
+  aiStatus: {
+    ai: { configured: false, reachable: false, tools: [] },
+    tts: { configured: false, reachable: false, voices: [] }
+  },
   wasm: null
 };
 
@@ -409,6 +414,8 @@ function runWasmPreview(entry, theme, layout, allEntries) {
       theme,
       layout,
       all_entries: allEntries,
+      page_templates: state.pageTemplates?.custom || [],
+      schemas: state.schemas || [],
       site_url: window.location.origin,
       site_name: layout?.brand_name || 'ZeeML CMS'
     });
@@ -538,6 +545,80 @@ async function loadRevisions(slug) {
   });
 }
 
+function syncTemplateDropdowns() {
+  const all = state.pageTemplates?.all || [];
+  const fTpl = $('f-template');
+  if (fTpl) {
+    const cur = state.activeEntry?.template_id || '';
+    fTpl.innerHTML = '<option value="">Use Collection Default</option>' +
+      all.map((t) => `<option value="${escapeAttr(t.id)}">${escapeAttr(t.name)}${t.is_builtin ? '' : ' (Custom)'}</option>`).join('');
+    fTpl.value = cur;
+  }
+  const scTpl = $('sc-default-template');
+  if (scTpl) {
+    const cur = scTpl.value || '';
+    scTpl.innerHTML = '<option value="">Standard Page (default)</option>' +
+      all.map((t) => `<option value="${escapeAttr(t.id)}">${escapeAttr(t.name)}${t.is_builtin ? '' : ' (Custom)'}</option>`).join('');
+    scTpl.value = cur;
+  }
+  const bpBtn = $('zcms-apply-tpl-blocks');
+  if (bpBtn) {
+    const tid = state.activeEntry?.template_id || '';
+    const tpl = all.find((t) => t.id === tid);
+    bpBtn.classList.toggle('is-hidden', !(tpl && Array.isArray(tpl.starter_blocks) && tpl.starter_blocks.length > 0));
+  }
+}
+
+function renderPageLayouts() {
+  const grid = $('zcms-page-layouts-grid');
+  if (!grid) return;
+  const all = state.pageTemplates?.all || [];
+  grid.innerHTML = all.map((t) => `<article class="zcms-card">
+    <div class="zcms-row-between" style="margin-bottom:.35rem">
+      <span class="zcms-badge">${escapeAttr(t.archetype)}</span>
+      <span class="zcms-badge zcms-badge-subtle">${t.is_builtin ? 'Built-in' : 'Custom'}</span>
+    </div>
+    <h4 style="margin:.25rem 0">${escapeAttr(t.name)}</h4>
+    <p class="zcms-muted" style="font-size:12px;margin:.2rem 0 .6rem">${escapeAttr(t.description || t.id)}</p>
+    <div class="zcms-muted" style="font-size:11px;margin-bottom:.5rem">Schema: <code>${escapeAttr(t.schema_type || 'default')}</code>${t.overrides?.max_width_px ? ` · ${t.overrides.max_width_px}px` : ''}</div>
+    ${t.is_builtin ? '' : `<div class="zcms-btn-group">
+      <button type="button" class="zcms-btn" data-edit-pt="${escapeAttr(t.id)}">Edit</button>
+      <button type="button" class="zcms-btn zcms-btn-danger" data-del-pt="${escapeAttr(t.id)}">Delete</button>
+    </div>`}
+  </article>`).join('');
+
+  grid.querySelectorAll('button[data-edit-pt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tpl = (state.pageTemplates?.custom || []).find((x) => x.id === btn.dataset.editPt);
+      if (!tpl) return;
+      $('pt-id').value = tpl.id;
+      $('pt-name').value = tpl.name;
+      $('pt-desc').value = tpl.description || '';
+      $('pt-archetype').value = tpl.archetype || 'standard';
+      $('pt-schema').value = tpl.schema_type || '';
+      $('pt-width').value = tpl.overrides?.max_width_px || '';
+      $('pt-color-mode').value = tpl.overrides?.color_mode || '';
+      $('pt-type-scale').value = tpl.overrides?.type_scale || '';
+      $('pt-hide-header').checked = Boolean(tpl.overrides?.hide_header);
+      $('pt-hide-footer').checked = Boolean(tpl.overrides?.hide_footer);
+      $('pt-css').value = tpl.scoped_css || '';
+      $('pt-header-html').value = tpl.wrapper_header_html || '';
+      $('pt-footer-html').value = tpl.wrapper_footer_html || '';
+    });
+  });
+  grid.querySelectorAll('button[data-del-pt]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const res = await apiJson(`/api/v1/page-templates?id=${encodeURIComponent(btn.dataset.delPt)}`, { method: 'DELETE' });
+      if (res.status === 'ok') {
+        showToast('Custom layout deleted', 'ok');
+        await refreshAll();
+      } else {
+        showToast(res.error || 'Could not delete layout', 'error');
+      }
+    });
+  });
+}
+
 function selectEntry(slug) {
   const found = state.entries.find((e) => e.slug === slug);
   if (!found) return;
@@ -559,6 +640,14 @@ function selectEntry(slug) {
   if ($('f-tgroup')) $('f-tgroup').value = state.activeEntry.translation_group || '';
   if ($('f-publish-at')) $('f-publish-at').value = (state.activeEntry.publish_at || '').slice(0, 16);
   if ($('f-unpublish-at')) $('f-unpublish-at').value = (state.activeEntry.unpublish_at || '').slice(0, 16);
+  syncTemplateDropdowns();
+  const ov = state.activeEntry.layout_overrides || {};
+  if ($('f-ov-width')) $('f-ov-width').value = ov.max_width_px || '';
+  if ($('f-ov-color-mode')) $('f-ov-color-mode').value = ov.color_mode || '';
+  if ($('f-ov-type-scale')) $('f-ov-type-scale').value = ov.type_scale || '';
+  if ($('f-ov-schema')) $('f-ov-schema').value = ov.schema_type || '';
+  if ($('f-ov-hide-header')) $('f-ov-hide-header').checked = Boolean(ov.hide_header);
+  if ($('f-ov-hide-footer')) $('f-ov-hide-footer').checked = Boolean(ov.hide_footer);
   if ($('wf-stage-badge')) {
     const stg = state.activeEntry.review_stage || (state.activeEntry.status === 'published' ? 'published' : 'draft');
     $('wf-stage-badge').textContent = stg;
@@ -878,6 +967,7 @@ function renderSchemas() {
       $('sc-name').value = sc.display_name;
       $('sc-desc').value = sc.description || '';
       if ($('sc-single')) $('sc-single').checked = Boolean(sc.is_single_type);
+      if ($('sc-default-template')) $('sc-default-template').value = sc.default_template_id || '';
       state.schemaFieldsDraft = JSON.parse(JSON.stringify(sc.fields || []));
       renderSchemaFieldsDraft();
     });
@@ -1136,11 +1226,156 @@ function renderContentTable() {
   });
 }
 
+function renderAiBarHtml(fieldKey, subIdx = null) {
+  if (!state.aiStatus?.ai?.reachable) return '';
+  const subAttr = subIdx === null ? '' : ` data-ai-sub="${subIdx}"`;
+  return `<div class="zcms-ai-bar" data-ai-field="${escapeAttr(fieldKey)}"${subAttr}>
+    <button type="button" class="zcms-btn" data-ai-act="grammar">Fix Grammar</button>
+    <select data-ai-mode aria-label="Rewrite style">
+      <option value="clear">Clear</option>
+      <option value="concise">Concise</option>
+      <option value="natural">Natural</option>
+      <option value="formal">Formal</option>
+    </select>
+    <button type="button" class="zcms-btn" data-ai-act="rewrite">Rewrite</button>
+  </div>
+  <div class="zcms-ai-diff-slot" data-ai-diff-for="${escapeAttr(fieldKey)}"${subAttr}></div>`;
+}
+
+function renderTtsPanelHtml() {
+  if (!state.aiStatus?.tts?.reachable) return '';
+  const voices = state.aiStatus.tts.voices || [];
+  const opts = voices.map((v) => `<option value="${escapeAttr(v.id)}">${escapeAttr(v.label)}</option>`).join('');
+  return `<div class="zcms-ai-tts-panel">
+    <strong style="font-size:12.5px">Generate Audio Narration from Page</strong>
+    <div class="zcms-ai-bar" style="margin-top:0">
+      <select data-tts-voice aria-label="Narration voice" style="flex:1;min-width:190px">${opts}</select>
+      <select data-tts-speed aria-label="Narration speed">
+        <option value="0.85">0.85x</option>
+        <option value="1.0" selected>1.0x</option>
+        <option value="1.15">1.15x</option>
+      </select>
+      <button type="button" class="zcms-btn zcms-btn-primary" data-ai-act="tts">Generate Audio</button>
+    </div>
+  </div>`;
+}
+
+function renderAiDiffHtml(tokens, original, revised, changed) {
+  if (!changed) {
+    return `<div class="zcms-ai-diff-box">
+      <span class="zcms-muted">No changes suggested — your text already reads cleanly.</span>
+      <div class="zcms-btn-group"><button type="button" class="zcms-btn" data-diff-act="dismiss">Dismiss</button></div>
+    </div>`;
+  }
+  const safeBody = (tokens && tokens.length)
+    ? tokens.map((t) => {
+      const txt = escapeAttr(t.text);
+      if (t.op === 'del') return `<del>${txt}</del>`;
+      if (t.op === 'ins') return `<ins>${txt}</ins>`;
+      return `<span>${txt}</span>`;
+    }).join(' ')
+    : `<del>${escapeAttr(original)}</del> <ins>${escapeAttr(revised)}</ins>`;
+  return `<div class="zcms-ai-diff-box">
+    <div>${safeBody}</div>
+    <div class="zcms-btn-group">
+      <button type="button" class="zcms-btn zcms-btn-primary" data-diff-act="apply">Apply Change</button>
+      <button type="button" class="zcms-btn" data-diff-act="dismiss">Dismiss</button>
+    </div>
+  </div>`;
+}
+
+function syncAiVisibility() {
+  const detectCard = $('zcms-ai-detect-card');
+  if (detectCard) {
+    const show = state.previewMode === 'audit' && Boolean(state.aiStatus?.ai?.reachable);
+    detectCard.classList.toggle('is-hidden', !show);
+  }
+  renderAiStatusCard();
+}
+
+function renderAiStatusCard() {
+  const writingBadge = $('zcms-ai-writing-badge');
+  const ttsBadge = $('zcms-ai-tts-badge');
+  const setBadge = (el, info) => {
+    if (!el) return;
+    el.classList.remove('zcms-badge-ok', 'zcms-badge-warn', 'zcms-badge-subtle');
+    if (info?.reachable) {
+      el.textContent = 'Connected';
+      el.classList.add('zcms-badge-ok');
+    } else if (info?.configured) {
+      el.textContent = 'Offline';
+      el.classList.add('zcms-badge-warn');
+    } else {
+      el.textContent = 'Not Configured';
+      el.classList.add('zcms-badge-subtle');
+    }
+  };
+  setBadge(writingBadge, state.aiStatus?.ai);
+  setBadge(ttsBadge, state.aiStatus?.tts);
+}
+
+async function loadAiStatus(rerenderBlocks = false) {
+  try {
+    const res = await apiJson('/api/v1/ai/status');
+    if (res && res.status === 'ok') {
+      state.aiStatus = {
+        ai: res.ai || { configured: false, reachable: false, tools: [] },
+        tts: res.tts || { configured: false, reachable: false, voices: [] }
+      };
+    }
+  } catch (_) {
+    // Fail-open: never break Admin Studio if assistant status cannot be reached
+  }
+  syncAiVisibility();
+  if (rerenderBlocks && state.activeEntry) renderBlocksEditor();
+}
+
+async function runAiDetect() {
+  if (!state.activeEntry) return;
+  const btn = $('zcms-ai-detect-btn');
+  const out = $('zcms-ai-detect-result');
+  if (!btn || !out) return;
+  btn.disabled = true;
+  const prevLabel = btn.textContent;
+  btn.textContent = 'Scanning...';
+  out.innerHTML = '<div class="zcms-muted">Analyzing page phrasing...</div>';
+  try {
+    const res = await apiJson('/api/v1/ai/detect', {
+      method: 'POST',
+      body: JSON.stringify({ blocks: state.activeEntry.blocks || [] })
+    });
+    if (res.status !== 'ok') {
+      out.innerHTML = `<div class="zcms-issue is-error">${escapeAttr(res.error || 'Could not run originality check.')}</div>`;
+      return;
+    }
+    const aiPct = Number(res.ai_probability || 0).toFixed(1);
+    const humanPct = Number(res.human_probability || 0).toFixed(1);
+    const badgeCls = res.ai_probability >= 65 ? 'zcms-badge-warn' : 'zcms-badge-ok';
+    const flagged = (res.sentences || []).filter((s) => s.flagged);
+    const flaggedHtml = flagged.length
+      ? `<div class="zcms-muted" style="margin-top:.2rem"><strong>Sentences to review (${flagged.length}):</strong></div>` +
+        flagged.slice(0, 6).map((s) => `<div class="zcms-issue is-warning">${escapeAttr(s.text)} <span class="zcms-muted">(${Number(s.ai_probability).toFixed(0)}%)</span></div>`).join('')
+      : '<div class="zcms-muted">No individual sentences flagged.</div>';
+    out.innerHTML = `<div class="zcms-row-between">
+      <span class="zcms-badge ${badgeCls}">${escapeAttr(res.verdict)}</span>
+      <span><strong>${humanPct}%</strong> natural · <strong>${aiPct}%</strong> automated</span>
+    </div>
+    ${res.summary ? `<div class="zcms-muted">${escapeAttr(res.summary)}</div>` : ''}
+    ${flaggedHtml}`;
+  } catch (err) {
+    out.innerHTML = `<div class="zcms-issue is-error">${escapeAttr(err.message || 'Originality check unavailable.')}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevLabel;
+  }
+}
+
 function renderBlockFieldsHtml(b) {
   if (b.type === 'hero') {
     return `
       <label>Heading (H1) <input data-k="heading" value="${escapeAttr(b.heading)}"></label>
       <label>Subheading (inline Markdown supported) <textarea data-k="subheading" rows="2">${escapeAttr(b.subheading)}</textarea></label>
+      ${renderAiBarHtml('subheading')}
       <div class="zcms-meta-grid">
         <label>Alignment <select data-k="align"><option value="left" ${b.align !== 'center' ? 'selected' : ''}>Left</option><option value="center" ${b.align === 'center' ? 'selected' : ''}>Centered</option></select></label>
         <label>CTA Label <input data-k="cta_label" value="${escapeAttr(b.cta_label || '')}"></label>
@@ -1160,7 +1395,8 @@ function renderBlockFieldsHtml(b) {
       </div>
       <label>Paragraphs (blank line separates paragraphs; supports **bold**, *italic*, \`code\`, [links](/slug), - bullets, &gt; quotes)
         <textarea data-k="paragraphs" rows="4">${escapeAttr((b.paragraphs || []).join('\n\n'))}</textarea>
-      </label>`;
+      </label>
+      ${renderAiBarHtml('paragraphs')}`;
   }
   if (b.type === 'feature_grid') {
     const itemsHtml = (b.items || []).map((it, ii) => `<div class="zcms-subcard" data-sub="${ii}">
@@ -1182,6 +1418,7 @@ function renderBlockFieldsHtml(b) {
     const itemsHtml = (b.items || []).map((it, ii) => `<div class="zcms-subcard" data-sub="${ii}">
       <label>Question <input data-subk="question" value="${escapeAttr(it.question)}"></label>
       <label>Answer <textarea data-subk="answer" rows="2">${escapeAttr(it.answer)}</textarea></label>
+      ${renderAiBarHtml('answer', ii)}
       <button type="button" class="zcms-btn zcms-btn-danger" data-subact="rm-item">Remove</button>
     </div>`).join('');
     return `
@@ -1227,7 +1464,8 @@ function renderBlockFieldsHtml(b) {
         <label>Tone <select data-k="tone"><option value="info" ${b.tone === 'info' ? 'selected' : ''}>Info</option><option value="tip" ${b.tone === 'tip' ? 'selected' : ''}>Tip</option><option value="warning" ${b.tone === 'warning' ? 'selected' : ''}>Warning</option></select></label>
         <label style="grid-column:span 2">Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
       </div>
-      <label>Body <textarea data-k="body" rows="2">${escapeAttr(b.body)}</textarea></label>`;
+      <label>Body <textarea data-k="body" rows="2">${escapeAttr(b.body)}</textarea></label>
+      ${renderAiBarHtml('body')}`;
   }
   if (b.type === 'code_block') {
     return `
@@ -1296,7 +1534,8 @@ function renderBlockFieldsHtml(b) {
   if (b.type === 'audio_embed') {
     return `
       <label>Audio Title <input data-k="title" value="${escapeAttr(b.title)}"></label>
-      <label>Audio URL (MP3/Opus/WAV — renders player once set) <input data-k="audio_url" value="${escapeAttr(b.audio_url || '')}" placeholder="https://example.com/audio.mp3 or /media/..."></label>`;
+      <label>Audio URL (MP3/Opus/WAV — renders player once set) <input data-k="audio_url" value="${escapeAttr(b.audio_url || '')}" placeholder="https://example.com/audio.mp3 or /media/..."></label>
+      ${renderTtsPanelHtml()}`;
   }
   return '';
 }
@@ -1426,6 +1665,107 @@ function renderBlocksEditor() {
       };
       inp.addEventListener(inp.tagName === 'SELECT' ? 'change' : 'input', handler);
     });
+
+    card.querySelectorAll('button[data-ai-act]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const act = btn.dataset.aiAct;
+        if (act === 'tts') {
+          const voiceSel = card.querySelector('select[data-tts-voice]');
+          const speedSel = card.querySelector('select[data-tts-speed]');
+          const prevTxt = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = 'Generating...';
+          try {
+            const res = await apiJson('/api/v1/ai/tts', {
+              method: 'POST',
+              body: JSON.stringify({
+                title: state.activeEntry?.seo?.title || '',
+                slug: state.activeEntry?.slug || 'page',
+                blocks: state.activeEntry?.blocks || [],
+                voice_id: voiceSel?.value || 'orion_heart_f',
+                speed: Number(speedSel?.value || 1.0)
+              })
+            });
+            if (res.status !== 'ok' || !res.audio_url) {
+              showToast(res.error || 'Could not generate audio narration.', 'error');
+              return;
+            }
+            blk.audio_url = res.audio_url;
+            blk.duration_sec = res.duration_sec || null;
+            if (res.asset) state.media = [res.asset, ...state.media.filter((m) => m.id !== res.asset.id)];
+            setDirty(true);
+            renderMedia();
+            renderBlocksEditor();
+            updatePreview();
+            const dur = Number(res.duration_sec || 0);
+            const mins = Math.floor(dur / 60);
+            const secs = String(dur % 60).padStart(2, '0');
+            showToast(`Audio narration saved (${mins}:${secs})`, 'ok');
+          } catch (err) {
+            showToast(err.message || 'Audio narration unavailable.', 'error');
+          } finally {
+            btn.disabled = false;
+            btn.textContent = prevTxt;
+          }
+          return;
+        }
+
+        const bar = btn.closest('.zcms-ai-bar');
+        const field = bar?.dataset.aiField;
+        const subIdx = bar?.dataset.aiSub !== undefined ? Number(bar.dataset.aiSub) : null;
+        const diffSlot = subIdx === null
+          ? card.querySelector(`.zcms-ai-diff-slot[data-ai-diff-for="${field}"]:not([data-ai-sub])`)
+          : card.querySelector(`.zcms-ai-diff-slot[data-ai-diff-for="${field}"][data-ai-sub="${subIdx}"]`);
+        const currentText = field === 'paragraphs'
+          ? (blk.paragraphs || []).join('\n\n')
+          : (subIdx !== null ? (blk.items?.[subIdx]?.[field] || '') : (blk[field] || ''));
+        if (!String(currentText || '').trim()) {
+          showToast('Add some text first before running the assistant.', 'warn');
+          return;
+        }
+        const endpoint = act === 'grammar' ? '/api/v1/ai/grammar' : '/api/v1/ai/rewrite';
+        const mode = act === 'rewrite' ? (bar.querySelector('select[data-ai-mode]')?.value || 'clear') : undefined;
+        const prevTxt = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = act === 'grammar' ? 'Checking...' : 'Rewriting...';
+        try {
+          const res = await apiJson(endpoint, {
+            method: 'POST',
+            body: JSON.stringify(act === 'grammar' ? { text: currentText } : { text: currentText, mode })
+          });
+          if (res.status !== 'ok') {
+            showToast(res.error || 'Assistant request failed.', 'error');
+            return;
+          }
+          if (diffSlot) {
+            diffSlot.innerHTML = renderAiDiffHtml(res.word_diff, res.original, res.revised, res.changed);
+            diffSlot.querySelector('button[data-diff-act="dismiss"]')?.addEventListener('click', () => {
+              diffSlot.innerHTML = '';
+            });
+            diffSlot.querySelector('button[data-diff-act="apply"]')?.addEventListener('click', () => {
+              const revised = String(res.revised || '');
+              if (field === 'paragraphs') {
+                blk.paragraphs = revised.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+              } else if (subIdx !== null && blk.items?.[subIdx]) {
+                blk.items[subIdx][field] = revised;
+              } else {
+                blk[field] = revised;
+              }
+              diffSlot.innerHTML = '';
+              setDirty(true);
+              renderBlocksEditor();
+              updatePreview();
+              showToast('Updated text applied.', 'ok');
+            });
+          }
+        } catch (err) {
+          showToast(err.message || 'Writing Assistant unavailable.', 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = prevTxt;
+        }
+      });
+    });
   });
 }
 
@@ -1450,6 +1790,26 @@ function syncMetaFields() {
   const unpubAt = $('f-unpublish-at')?.value.trim() || '';
   state.activeEntry.publish_at = pubAt ? (pubAt.length === 16 ? `${pubAt}:00Z` : pubAt) : null;
   state.activeEntry.unpublish_at = unpubAt ? (unpubAt.length === 16 ? `${unpubAt}:00Z` : unpubAt) : null;
+  const tplId = $('f-template')?.value || '';
+  state.activeEntry.template_id = tplId || null;
+  const ovW = Number($('f-ov-width')?.value || 0);
+  const ovCm = $('f-ov-color-mode')?.value || '';
+  const ovTs = $('f-ov-type-scale')?.value || '';
+  const ovSc = $('f-ov-schema')?.value || '';
+  const ovHh = Boolean($('f-ov-hide-header')?.checked);
+  const ovHf = Boolean($('f-ov-hide-footer')?.checked);
+  if (ovW || ovCm || ovTs || ovSc || ovHh || ovHf) {
+    state.activeEntry.layout_overrides = {
+      max_width_px: ovW >= 560 && ovW <= 1440 ? ovW : null,
+      color_mode: ovCm || null,
+      type_scale: ovTs || null,
+      hide_header: ovHh ? true : null,
+      hide_footer: ovHf ? true : null,
+      schema_type: ovSc || null
+    };
+  } else {
+    state.activeEntry.layout_overrides = null;
+  }
   state.activeEntry.updated_at = new Date().toISOString();
 }
 
@@ -1460,7 +1820,13 @@ async function updatePreview() {
   if (!result) {
     result = await apiJson('/api/v1/preview', {
       method: 'POST',
-      body: JSON.stringify({ entry: state.activeEntry, theme: state.theme, layout: state.layout })
+      body: JSON.stringify({
+        entry: state.activeEntry,
+        theme: state.theme,
+        layout: state.layout,
+        page_templates: state.pageTemplates?.custom || [],
+        schemas: state.schemas || []
+      })
     });
   }
   if (!result.ok) {
@@ -1551,6 +1917,8 @@ function renderTemplates() {
     state.wizardTheme = { name: id, ...tokens };
     $('wiz-brand-color').value = preset.accent;
     renderTemplates();
+  renderPageLayouts();
+  syncTemplateDropdowns();
   });
 
   $('zcms-templates-grid').innerHTML = state.templates.map((t) => `<article class="zcms-card">
@@ -1915,6 +2283,14 @@ function renderSiteHealth() {
   for (const c of h.redirect_chains) alerts.push(`<div class="zcms-issue is-warning"><strong>Redirect Chain:</strong> ${escapeAttr(c.hops.join(' → '))}</div>`);
   $('zcms-health-alerts').innerHTML = alerts.length ? alerts.join('') : '<div class="zcms-issue">Zero orphan pages, broken internal links, or redirect chains detected.</div>';
 
+  const monoCard = $('zcms-sh-monotony-card');
+  const monoList = $('zcms-sh-monotony-list');
+  const warnings = h.monotony_warnings || [];
+  if (monoCard && monoList) {
+    monoCard.classList.toggle('is-hidden', warnings.length === 0);
+    monoList.innerHTML = warnings.map((w) => `<div class="zcms-issue is-warning"><strong>${escapeAttr(w.collection)}:</strong> ${escapeAttr(w.message)}</div>`).join('');
+  }
+
   $('zcms-health-pages').innerHTML = (h.pages || []).map((p) => `<tr>
     <td><strong>${escapeAttr(p.slug)}</strong></td>
     <td>${p.score}/100</td>
@@ -1982,13 +2358,14 @@ async function refreshAll(selectSlug = null) {
   }
   hideAuthOverlay();
 
-  const [health, entriesRes, themeRes, shellRes, layoutRes, tplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, trTokRes, auditRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
+  const [health, entriesRes, themeRes, shellRes, layoutRes, tplRes, pageTplRes, mediaRes, redRes, intRes, whRes, dlvRes, tokRes, trTokRes, auditRes, usersRes, schemasRes, compsRes, pubPolRes, smtpRes, formRes, siteHealthRes, pulseRes] = await Promise.all([
     apiJson('/api/v1/health'),
     apiJson('/api/v1/entries'),
     apiJson('/api/v1/theme'),
     apiJson('/api/v1/theme/shell'),
     apiJson('/api/v1/layout'),
     apiJson('/api/v1/templates'),
+    apiJson('/api/v1/page-templates'),
     apiJson('/api/v1/media'),
     apiJson('/api/v1/redirects'),
     apiJson('/api/v1/integrations'),
@@ -2028,6 +2405,13 @@ async function refreshAll(selectSlug = null) {
   if (shellRes.shell) state.themeShell = shellRes.shell;
   state.layout = layoutRes.layout;
   state.templates = tplRes.templates || [];
+  if (pageTplRes && pageTplRes.status === 'ok') {
+    state.pageTemplates = {
+      built_in: pageTplRes.built_in || [],
+      custom: pageTplRes.custom || [],
+      all: pageTplRes.all || []
+    };
+  }
   state.media = mediaRes.media || [];
   state.redirects = redRes.redirects || [];
   state.integrations = intRes.integrations || {};
@@ -2052,6 +2436,8 @@ async function refreshAll(selectSlug = null) {
   renderSchemas();
   renderLayoutForm();
   renderTemplates();
+  renderPageLayouts();
+  syncTemplateDropdowns();
   renderThemeForm();
   renderMedia();
   renderRedirects();
@@ -2059,6 +2445,7 @@ async function refreshAll(selectSlug = null) {
   renderHeadlessCards();
   renderSiteHealth();
   renderCrawlerPulse();
+  await loadAiStatus(false);
   const target = selectSlug || state.activeEntry?.slug || state.entries[0]?.slug;
   if (target) selectEntry(target);
 }
@@ -2142,7 +2529,9 @@ function renderUpgrades() {
       badge.className = 'zcms-badge zcms-badge-warn';
       meta.innerHTML = `Signed Ed25519 release <strong>v${escapeAttr(rel.version)}</strong> (${escapeAttr(rel.released_at)}). Click <strong>Run Pre-Flight Check</strong> to inspect compatibility before upgrading.`;
     } else {
-      badge.textContent = `Up to Date (v${rel.version})`;
+      badge.textContent = (st.active_version && st.active_version !== rel.version)
+        ? `Up to Date (Active v${st.active_version} · Feed v${rel.version})`
+        : `Up to Date (v${rel.version})`;
       badge.className = 'zcms-badge zcms-badge-ok';
       meta.innerHTML = `You are running the latest verified release on the <strong>${escapeAttr(st.channel)}</strong> channel.`;
     }
@@ -2172,7 +2561,15 @@ function renderUpgrades() {
         const id = btn.dataset.upgRollback;
         if (!confirm(`Restore pre-upgrade snapshot "${id}"? This reverts cms.redb to its pre-upgrade state.`)) return;
         const r = await apiJson('/api/v1/system/upgrades/rollback', { method: 'POST', body: JSON.stringify({ snapshot_id: id }) });
-        showToast(r.status === 'ok' ? r.message : (r.error || 'Rollback failed'));
+        if (r.status === 'ok') {
+          const msg = r.message || 'Pre-upgrade snapshot restored. Restart ZeeML CMS to complete rollback.';
+          setUpgradeAlert(msg, true);
+          showToast(msg, 'ok');
+        } else {
+          const err = r.error || 'Rollback failed';
+          setUpgradeAlert(err);
+          showToast(err, 'error');
+        }
         await loadUpgradeStatus();
       });
     });
@@ -2272,15 +2669,76 @@ function wireEvents() {
       $('zcms-preview-frame').classList.toggle('is-hidden', state.previewMode !== 'html');
       $('zcms-preview-md').classList.toggle('is-hidden', state.previewMode !== 'md');
       $('zcms-preview-audit').classList.toggle('is-hidden', state.previewMode !== 'audit');
+      syncAiVisibility();
     });
   });
+  $('zcms-ai-detect-btn')?.addEventListener('click', runAiDetect);
+  $('zcms-ai-refresh-btn')?.addEventListener('click', async () => {
+    await loadAiStatus(true);
+    showToast('Assistant status refreshed.', 'ok');
+  });
 
-  ['f-slug', 'f-collection', 'f-status', 'f-title', 'f-desc', 'f-robots', 'f-author', 'f-tags', 'f-og-image', 'f-og-alt', 'f-excerpt', 'f-locale', 'f-tgroup', 'f-publish-at', 'f-unpublish-at'].forEach((id) => {
-    $(id)?.addEventListener($(id).tagName === 'SELECT' || $(id).type === 'datetime-local' ? 'change' : 'input', () => {
+  ['f-slug', 'f-collection', 'f-status', 'f-title', 'f-desc', 'f-robots', 'f-author', 'f-tags', 'f-og-image', 'f-og-alt', 'f-excerpt', 'f-locale', 'f-tgroup', 'f-publish-at', 'f-unpublish-at', 'f-template', 'f-ov-width', 'f-ov-color-mode', 'f-ov-type-scale', 'f-ov-schema', 'f-ov-hide-header', 'f-ov-hide-footer'].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener(el.tagName === 'SELECT' || el.type === 'datetime-local' || el.type === 'checkbox' ? 'change' : 'input', () => {
       setDirty(true);
       if (id === 'f-collection') renderCustomFieldsEditor();
+      if (id === 'f-template') {
+        syncMetaFields();
+        syncTemplateDropdowns();
+      }
       updatePreview();
     });
+  });
+  $('zcms-apply-tpl-blocks')?.addEventListener('click', () => {
+    if (!state.activeEntry) return;
+    const tid = state.activeEntry.template_id || '';
+    const tpl = (state.pageTemplates?.all || []).find((t) => t.id === tid);
+    if (!tpl || !Array.isArray(tpl.starter_blocks) || !tpl.starter_blocks.length) return;
+    if ((state.activeEntry.blocks || []).length > 0 && !window.confirm(`Replace current sections with the "${tpl.name}" starter blueprint?`)) return;
+    state.activeEntry.blocks = JSON.parse(JSON.stringify(tpl.starter_blocks));
+    setDirty(true);
+    renderBlocksEditor();
+    updatePreview();
+    showToast(`Loaded "${tpl.name}" blueprint.`, 'ok');
+  });
+  $('pt-reset-btn')?.addEventListener('click', () => {
+    ['pt-id', 'pt-name', 'pt-desc', 'pt-width', 'pt-css', 'pt-header-html', 'pt-footer-html'].forEach((id) => { if ($(id)) $(id).value = ''; });
+    if ($('pt-archetype')) $('pt-archetype').value = 'standard';
+    ['pt-schema', 'pt-color-mode', 'pt-type-scale'].forEach((id) => { if ($(id)) $(id).value = ''; });
+    if ($('pt-hide-header')) $('pt-hide-header').checked = false;
+    if ($('pt-hide-footer')) $('pt-hide-footer').checked = false;
+  });
+  $('pt-save-btn')?.addEventListener('click', async () => {
+    const w = Number($('pt-width')?.value || 0);
+    const tpl = {
+      id: ($('pt-id')?.value || '').trim().toLowerCase(),
+      name: ($('pt-name')?.value || '').trim(),
+      description: ($('pt-desc')?.value || '').trim(),
+      archetype: $('pt-archetype')?.value || 'standard',
+      schema_type: $('pt-schema')?.value || null,
+      overrides: {
+        max_width_px: w > 0 ? w : null,
+        color_mode: $('pt-color-mode')?.value || null,
+        type_scale: $('pt-type-scale')?.value || null,
+        hide_header: $('pt-hide-header')?.checked ? true : null,
+        hide_footer: $('pt-hide-footer')?.checked ? true : null,
+        schema_type: $('pt-schema')?.value || null
+      },
+      starter_blocks: [],
+      scoped_css: $('pt-css')?.value || '',
+      wrapper_header_html: $('pt-header-html')?.value || '',
+      wrapper_footer_html: $('pt-footer-html')?.value || '',
+      is_builtin: false
+    };
+    const res = await apiJson('/api/v1/page-templates', { method: 'POST', body: JSON.stringify(tpl) });
+    if (res.status === 'ok') {
+      showToast(`Saved custom layout "${tpl.name}"`, 'ok');
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Could not save custom layout', 'error');
+    }
   });
 
   // P2 Content Manager Table, Filters, Pagination, Bulk Actions & Scheduler
@@ -2433,6 +2891,7 @@ function wireEvents() {
       display_name: $('sc-name').value.trim(),
       description: $('sc-desc').value.trim(),
       is_single_type: Boolean($('sc-single')?.checked),
+      default_template_id: ($('sc-default-template')?.value || '').trim() || null,
       fields: (state.schemaFieldsDraft || []).map((f) => ({
         name: (f.name || '').trim().toLowerCase(),
         label: (f.label || '').trim(),
@@ -3342,6 +3801,8 @@ function wireEvents() {
     const hex = $('wiz-brand-color').value || '#1e3a8a';
     state.wizardTheme = buildAutoHarmonyTheme(hex, `harmony-${hex.slice(1)}`);
     renderTemplates();
+  renderPageLayouts();
+  syncTemplateDropdowns();
     showToast(`Auto-harmonized palette from ${hex}`);
   });
 

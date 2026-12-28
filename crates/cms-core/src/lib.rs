@@ -1,6 +1,7 @@
 pub mod blocks;
 pub mod integrations;
 pub mod linter;
+pub mod page_templates;
 pub mod render;
 pub mod schemas;
 pub mod site_health;
@@ -16,12 +17,19 @@ pub use integrations::{
     SiteIntegrations,
 };
 pub use linter::{audit_entry, AuditReport, LintIssue, LintSeverity};
+pub use page_templates::{
+    builtin_standard_template, effective_schema_type, is_builtin_page_template_id,
+    list_builtin_page_templates, merge_overrides, resolve_effective_template,
+    validate_layout_overrides, validate_page_template, LayoutArchetype, LayoutOverrides,
+    PageTemplate, SchemaOrgType,
+};
 pub use render::{
-    build_json_ld, escape_html, render_blocks_html, render_blocks_html_with_entries,
-    render_document_html, render_document_html_full, render_document_html_with_context,
-    render_document_html_with_shell, render_entry_markdown, render_inline_markdown,
-    render_llms_txt, render_rss_xml, render_sitemap_xml, sanitize_custom_shell_html,
-    validate_custom_shell_html,
+    build_json_ld, build_json_ld_with_template, escape_html, extract_toc_items,
+    render_blocks_html, render_blocks_html_with_entries, render_document_html,
+    render_document_html_full, render_document_html_with_context,
+    render_document_html_with_shell, render_document_html_with_template, render_entry_markdown,
+    render_inline_markdown, render_llms_txt, render_rss_xml, render_sitemap_xml,
+    sanitize_custom_shell_html, validate_custom_shell_html,
 };
 pub use schemas::{
     strip_private_fields, validate_component_schema, validate_entry_against_schema,
@@ -29,8 +37,9 @@ pub use schemas::{
     ContentTypeSchema, FieldCondition, FieldType, SchemaField,
 };
 pub use site_health::{
-    analyze_site_health, analyze_site_health_with_layout, extract_internal_links, BrokenLink,
-    PageHealthRow, RedirectChain, RedirectInfo, SiteHealthReport,
+    analyze_site_health, analyze_site_health_with_layout, analyze_site_health_with_templates,
+    extract_internal_links, BrokenLink, PageHealthRow, RedirectChain, RedirectInfo,
+    SiteHealthReport, StructuralMonotonyWarning,
 };
 pub use templates::{find_starter_template, list_starter_templates, StarterTemplate};
 pub use theme::{compile_theme_css, render_font_pairing_head, CustomThemeShell, ThemeTokens};
@@ -57,6 +66,29 @@ pub fn render_and_audit_with_context_json(
     site_url: &str,
     site_name: &str,
 ) -> String {
+    render_and_audit_full_json(
+        entry_json,
+        theme_json,
+        layout_json,
+        all_entries_json,
+        None,
+        None,
+        site_url,
+        site_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_and_audit_full_json(
+    entry_json: &str,
+    theme_json: Option<&str>,
+    layout_json: Option<&str>,
+    all_entries_json: Option<&str>,
+    page_templates_json: Option<&str>,
+    schemas_json: Option<&str>,
+    site_url: &str,
+    site_name: &str,
+) -> String {
     let parsed: Result<ContentEntry, _> = serde_json::from_str(entry_json);
     let theme: ThemeTokens = theme_json
         .and_then(|raw| serde_json::from_str(raw).ok())
@@ -65,6 +97,12 @@ pub fn render_and_audit_with_context_json(
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
     let all_entries: Vec<ContentEntry> = all_entries_json
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let custom_templates: Vec<PageTemplate> = page_templates_json
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let schemas: Vec<ContentTypeSchema> = schemas_json
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
 
@@ -77,13 +115,17 @@ pub fn render_and_audit_with_context_json(
                 })
                 .to_string();
             }
-            let html = render_document_html_with_context(
+            let eff_tpl = resolve_effective_template(&entry, &schemas, &custom_templates);
+            let html = render_document_html_with_template(
                 site_url,
                 site_name,
                 &entry,
                 &theme,
                 &layout,
+                &SiteIntegrations::default(),
                 &all_entries,
+                &CustomThemeShell::default(),
+                &eff_tpl,
             );
             let markdown = render_entry_markdown(&entry);
             let audit = audit_entry(&entry, &html);
@@ -91,7 +133,9 @@ pub fn render_and_audit_with_context_json(
                 "ok": true,
                 "html": html,
                 "markdown": markdown,
-                "audit": audit
+                "audit": audit,
+                "effective_template_id": eff_tpl.id,
+                "effective_archetype": eff_tpl.archetype.as_str()
             })
             .to_string()
         }
@@ -151,13 +195,17 @@ mod wasm_ffi {
         let theme_str = v.get("theme").map(|t| t.to_string());
         let layout_str = v.get("layout").map(|l| l.to_string());
         let entries_str = v.get("all_entries").map(|a| a.to_string());
+        let page_tpls_str = v.get("page_templates").map(|p| p.to_string());
+        let schemas_str = v.get("schemas").map(|s| s.to_string());
         let site_url = v.get("site_url").and_then(|s| s.as_str()).unwrap_or("http://127.0.0.1:5090");
         let site_name = v.get("site_name").and_then(|s| s.as_str()).unwrap_or("ZeeML CMS");
-        let out = render_and_audit_with_context_json(
+        let out = render_and_audit_full_json(
             &entry_str,
             theme_str.as_deref(),
             layout_str.as_deref(),
             entries_str.as_deref(),
+            page_tpls_str.as_deref(),
+            schemas_str.as_deref(),
             site_url,
             site_name,
         );
@@ -206,6 +254,8 @@ mod tests {
             review_stage: None,
             review_note: None,
             custom_fields: Default::default(),
+            template_id: None,
+            layout_overrides: None,
             blocks: vec![
                 Block::Hero {
                     heading: "Build fast, searchable sites without plugin bloat".to_string(),
@@ -401,5 +451,55 @@ mod tests {
         assert!(!stripped.contains("<svg"));
         assert!(!stripped.contains("javascript:"));
         assert!(stripped.contains("class=\"ok\""));
+    }
+
+    #[test]
+    fn all_six_archetypes_render_single_h1_without_hero_and_docs_toc_matches_ids() {
+        let mut entry = sample_entry();
+        entry.blocks = vec![
+            Block::RichText {
+                heading: Some("Getting Started".to_string()),
+                heading_level: 2,
+                paragraphs: vec!["First section prose for readers.".to_string()],
+            },
+            Block::RichText {
+                heading: Some("Advanced Setup".to_string()),
+                heading_level: 2,
+                paragraphs: vec!["Second section prose for readers.".to_string()],
+            },
+        ];
+
+        for tpl in list_builtin_page_templates() {
+            if matches!(tpl.archetype, LayoutArchetype::Standard | LayoutArchetype::Landing) {
+                continue;
+            }
+            let html = render_document_html_with_template(
+                "https://example.com",
+                "ZeeML CMS",
+                &entry,
+                &ThemeTokens::default(),
+                &SiteLayout::default(),
+                &SiteIntegrations::default(),
+                &[],
+                &CustomThemeShell::default(),
+                &tpl,
+            );
+            let audit = audit_entry(&entry, &html);
+            assert_eq!(audit.score, 100, "archetype {} failed audit: {:?}", tpl.id, audit.issues);
+            assert_eq!(html.matches("<h1").count(), 1, "archetype {} must have 1 h1", tpl.id);
+            assert!(!html.contains("wikidata.org"));
+            if tpl.archetype == LayoutArchetype::DocsToc {
+                assert!(html.contains("class=\"zcms-toc\""));
+                assert!(html.contains("href=\"#getting-started\""));
+                assert!(html.contains("<h2 id=\"getting-started\">"));
+                assert!(html.contains("\"@type\":\"TechArticle\""));
+            }
+            if tpl.archetype == LayoutArchetype::Editorial {
+                assert!(html.contains("\"@type\":\"BlogPosting\""));
+            }
+            if tpl.archetype == LayoutArchetype::Brief {
+                assert!(html.contains("\"@type\":\"Article\""));
+            }
+        }
     }
 }
