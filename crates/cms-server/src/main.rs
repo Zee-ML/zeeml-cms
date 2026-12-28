@@ -3,6 +3,7 @@ mod config;
 mod crawler_pulse;
 mod crypto;
 mod guardrails;
+mod mcp;
 mod media;
 mod server;
 mod smtp;
@@ -153,8 +154,14 @@ fn main() {
                 }
             }
         }
+        "mcp" => {
+            if let Err(e) = mcp::run_stdio_mcp(&args[1..], &cfg) {
+                eprintln!("[zeeml-cms mcp] Error: {e}");
+                std::process::exit(1);
+            }
+        }
         other => {
-            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|keygen-release|sign-manifest]");
+            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|mcp|keygen-release|sign-manifest]");
             std::process::exit(2);
         }
     }

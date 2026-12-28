@@ -67,11 +67,12 @@ pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String
         }
     );
     println!(
-        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | TrustedProxies: {} | AI={} | TTS={}",
+        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | TrustedProxies: {} | MCP={} | AI={} | TTS={}",
         if cfg.is_prod { "production" } else { "development" },
         cfg.max_concurrent_conns,
         cfg.socket_timeout_secs,
         cfg.trusted_proxies.len(),
+        if cfg.mcp_enabled { "on" } else { "off" },
         cfg.ai_sidecar_url.as_deref().unwrap_or("disabled"),
         cfg.tts_sidecar_url.as_deref().unwrap_or("disabled")
     );
@@ -114,7 +115,7 @@ fn load_admin_asset(cfg: &CmsConfig, rel_name: &str, embedded: &'static str) -> 
     embedded.to_string()
 }
 
-fn now_iso_utc() -> String {
+pub(crate) fn now_iso_utc() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -309,7 +310,7 @@ fn login_limiter() -> &'static LoginRateLimiter {
     LIMITER.get_or_init(LoginRateLimiter::new)
 }
 
-enum AuthIdentity {
+pub(crate) enum AuthIdentity {
     AdminSession(AdminUserPublic),
     EnvMasterToken,
     ScopedToken(ApiToken),
@@ -317,7 +318,7 @@ enum AuthIdentity {
     Anonymous,
 }
 
-fn log_audit(storage: &CmsStorage, identity: &AuthIdentity, action: &str, target: &str, details: &str) {
+pub(crate) fn log_audit(storage: &CmsStorage, identity: &AuthIdentity, action: &str, target: &str, details: &str) {
     let (actor, role) = match identity {
         AuthIdentity::AdminSession(u) => (u.email.clone(), u.role.clone()),
         AuthIdentity::EnvMasterToken => ("env_master_token".to_string(), "super_admin".to_string()),
@@ -341,7 +342,7 @@ fn extract_cookie(cookie_hdr: Option<&str>, name: &str) -> Option<String> {
     None
 }
 
-fn resolve_identity(
+pub(crate) fn resolve_identity(
     cfg: &CmsConfig,
     storage: &CmsStorage,
     auth_header: Option<&str>,
@@ -801,6 +802,120 @@ pub(crate) fn handle_connection(
                 stream.flush()
             }
             _ => write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Media Not Found", true, None),
+        };
+    }
+
+    // 2.5. Built-in Streamable HTTP MCP Endpoint (/mcp)
+    if path == "/mcp" || path == "/mcp/" {
+        if !cfg.mcp_enabled {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32000, "message": "MCP endpoint is disabled on this server (ZEEML_CMS_MCP_ENABLED=false)." }
+            })
+            .to_string();
+            return write_text(&mut stream, 404, "application/json; charset=utf-8", &payload, true, None);
+        }
+        if method == "OPTIONS" {
+            let hdr = "HTTP/1.1 204 No Content\r\nAllow: POST, OPTIONS\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\nX-Robots-Tag: noindex, nofollow\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(hdr.as_bytes())?;
+            return stream.flush();
+        }
+        if method != "POST" {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32000, "message": "Method Not Allowed: use POST /mcp with application/json." }
+            })
+            .to_string();
+            let hdr = format!(
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, OPTIONS\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nX-Robots-Tag: noindex, nofollow\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(hdr.as_bytes())?;
+            stream.write_all(payload.as_bytes())?;
+            return stream.flush();
+        }
+        if !is_same_origin_csrf_safe(origin_header.as_deref(), host_header.as_deref()) {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32001, "message": "Forbidden: cross-origin MCP request blocked (CSRF guard)." }
+            })
+            .to_string();
+            return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+        }
+
+        let identity = resolve_identity(
+            cfg,
+            &storage,
+            auth_header.as_deref(),
+            cookie_header.as_deref(),
+        );
+        let has_admin = storage.has_admin_users().unwrap_or(false);
+        let auth_enforced = has_admin || cfg.api_token.is_some() || cfg.is_prod;
+        match &identity {
+            AuthIdentity::TransferToken(_) => {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32001, "message": "Forbidden: transfer tokens cannot access MCP endpoints." }
+                })
+                .to_string();
+                return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
+            }
+            AuthIdentity::Anonymous if auth_enforced => {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32001, "message": "Unauthorized: provide a valid Bearer API token to call /mcp." }
+                })
+                .to_string();
+                let hdr = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"zeeml-cms-mcp\"\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nX-Robots-Tag: noindex, nofollow\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(hdr.as_bytes())?;
+                stream.write_all(payload.as_bytes())?;
+                return stream.flush();
+            }
+            _ => {}
+        }
+
+        let mcp_body_cap: usize = 256 * 1024;
+        if content_length > mcp_body_cap {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": format!("Payload Too Large: MCP request exceeds {mcp_body_cap} bytes") }
+            })
+            .to_string();
+            return write_text(&mut stream, 413, "application/json; charset=utf-8", &payload, true, None);
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        if cfg.ai_sidecar_url.is_some() {
+            let ai_sock_timeout = Duration::from_secs(cfg.ai_timeout_secs + 10);
+            let _ = stream.set_read_timeout(Some(ai_sock_timeout));
+            let _ = stream.set_write_timeout(Some(ai_sock_timeout));
+        }
+
+        return match crate::mcp::handle_jsonrpc_bytes(&body, cfg, &storage, &identity) {
+            Some(resp_json) => write_text(
+                &mut stream,
+                200,
+                "application/json; charset=utf-8",
+                &resp_json,
+                true,
+                None,
+            ),
+            None => {
+                let hdr = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nX-Robots-Tag: noindex, nofollow\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+                stream.write_all(hdr.as_bytes())?;
+                stream.flush()
+            }
         };
     }
 
@@ -2797,6 +2912,7 @@ mod security_tests {
             ai_timeout_secs: 45,
             tts_timeout_secs: 90,
             ai_max_concurrent: 2,
+            mcp_enabled: true,
             update_manifest_url: "https://releases.zeeml.com/cms/releases.json".to_string(),
             update_pubkey_hex: None,
         };

@@ -40,6 +40,8 @@ pub struct CmsConfig {
     pub tts_timeout_secs: u64,
     /// Maximum concurrent in-flight AI/TTS proxy requests.
     pub ai_max_concurrent: usize,
+    /// Enable the built-in Streamable HTTP MCP endpoint (`POST /mcp`). Default: true.
+    pub mcp_enabled: bool,
     /// Signed release manifest URL (defaults to https://releases.zeeml.com/cms/releases.json).
     pub update_manifest_url: String,
     /// Optional Ed25519 public key hex override for custom/staging release signing.
@@ -117,6 +119,13 @@ impl CmsConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(2)
             .clamp(1, 8);
+        let mcp_enabled = std::env::var("ZEEML_CMS_MCP_ENABLED")
+            .ok()
+            .map(|v| {
+                let t = v.trim();
+                !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+            })
+            .unwrap_or(true);
         let update_manifest_url = std::env::var("ZEEML_CMS_UPDATE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -145,6 +154,7 @@ impl CmsConfig {
             ai_timeout_secs,
             tts_timeout_secs,
             ai_max_concurrent,
+            mcp_enabled,
             update_manifest_url,
             update_pubkey_hex,
         }

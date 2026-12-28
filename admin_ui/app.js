@@ -2263,6 +2263,9 @@ function renderHeadlessCards() {
   if ($('zcms-headless-snippets')) {
     $('zcms-headless-snippets').textContent = `# 1. Fetch all entries (curl)\ncurl -s ${origin}/api/v1/entries\n\n# 2. Fetch rendered HTML + Markdown + SEO Audit (JavaScript)\nconst { entry, html, markdown, audit } = await fetch('${origin}/api/v1/entries?slug=/').then(r => r.json());\n\n# 3. Publish / Update entry with Bearer token (Python)\nimport requests\nrequests.post('${origin}/api/v1/entries',\n  headers={'Authorization': 'Bearer YOUR_TOKEN'},\n  json=entry_payload)\n\n# 4. Full Site JSON Backup\ncurl -s ${origin}/api/v1/system/backup -o zeeml-backup.json`;
   }
+  if ($('zcms-mcp-snippets')) {
+    $('zcms-mcp-snippets').textContent = `// Option 1: Streamable HTTP (Claude Code / Cursor / Antigravity / Codex)\n{\n  "mcpServers": {\n    "zeeml-cms": {\n      "url": "${origin}/mcp",\n      "headers": {\n        "Authorization": "Bearer YOUR_API_KEY"\n      }\n    }\n  }\n}\n\n// Option 2: Local Stdio Bridge (single binary)\n{\n  "mcpServers": {\n    "zeeml-cms": {\n      "command": "zeeml-cms",\n      "args": ["mcp", "--url", "${origin}"],\n      "env": {\n        "ZEEML_CMS_TOKEN": "YOUR_API_KEY"\n      }\n    }\n  }\n}`;
+  }
 }
 
 function renderSiteHealth() {
@@ -3260,6 +3263,11 @@ function wireEvents() {
   $('zcms-copy-api-snippet')?.addEventListener('click', () => {
     navigator.clipboard?.writeText($('zcms-headless-snippets')?.textContent || '');
     showToast('Copied API snippets');
+  });
+
+  $('zcms-copy-mcp-snippet')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText($('zcms-mcp-snippets')?.textContent || '');
+    showToast('Copied MCP config');
   });
 
   $('zcms-test-form-btn')?.addEventListener('click', async () => {

@@ -91,10 +91,10 @@ const releaseObj = {
   target_schema_version: targetSchema,
   security_release: securityRelease,
   highlights: [
-    `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries, under 4 MB)`,
+    `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries, under 4.1 MB)`,
+    'Built-in zero-dependency MCP server (POST /mcp Streamable HTTP + zeeml-cms mcp stdio bridge, 14 core + 2 optional AI tools)',
     '6 built-in page layout archetypes, custom reusable PageTemplates, and Site Health monotony advisories',
-    'Optional fail-open Writing & Audio Assistants (grammar, rewrite, originality check, speech narration)',
-    'Argon2id password hashing, embedded WASM preview, and PageTemplate-preserving one-click rollback',
+    'Optional fail-open Writing & Audio Assistants, Argon2id auth, embedded WASM preview, and 1-click rollback',
   ],
   breaking_changes: [],
   reserved_schema_fields: [],

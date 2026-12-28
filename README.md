@@ -3,7 +3,8 @@
 A lightweight (**under 4 MB**, ~3.2–4 MB across platforms), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API) with zero external runtime dependencies.
 
 ## Highlights
-- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.19 MB` Windows binary, `417 KB` WebAssembly preview engine).
+- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.71 MB` Windows binary, ~`3.3–4.1 MB` across platforms, `417 KB` WebAssembly preview engine).
+- **Built-In MCP Server (`v1.1.0`):** Zero-dependency Model Context Protocol server embedded directly in the binary (`POST /mcp` Streamable HTTP + `zeeml-cms mcp` stdio bridge, plus offline `--direct` mode). Exposes 14 core tools (16 with optional AI sidecars) and 3 read-only resources for Claude Code, Cursor, Antigravity, and Codex while enforcing scoped API keys, audit logging, and revision rollback.
 - **Dual-Mode Publishing:** Serves fast SEO-ready HTML pages, Markdown twins (`/<slug>.md`), `/sitemap.xml`, `/rss.xml`, `/llms.txt`, and a full `/api/v1/*` Headless REST API.
 - **Per-Page Layouts & Custom Templates (`v1.0.0`):** 6 built-in layout archetypes (`standard`, `editorial`, `docs-toc`, `brief`, `feature`, `landing`), hero-free native `<h1>` rendering, sticky `"On This Page"` TOC, dynamic `WebPage`/`BlogPosting`/`Article`/`TechArticle` JSON-LD, collection defaults, reusable custom `PageTemplate`s, and Site Health structural monotony advisories.
 - **Optional Writing & Audio Assistants (`v1.0.0`):** Fail-open sidecar proxies for Grammar Check, 4-mode Rewrite (`Clear`, `Concise`, `Natural`, `Formal`), Originality Check, and Text-to-Speech Audio Narration (saved to `/audio` with HTTP `206` Range streaming). Zero bloat when unconfigured.
@@ -112,6 +113,40 @@ Define custom content types, Single Types (like global site banners), reusable f
 Upload images (with in-browser crop & WebP conversion), MP4/WebM video (served with O(1) RAM HTTP `206 Partial Content` Range streaming), MP3/WAV/OGG audio, and PDFs. Organize by folder, import from public URLs (SSRF-protected), edit alt/caption metadata, or replace a file in-place without breaking existing URLs.
 
 ![ZeeML CMS Rich Media Library](docs/screenshots/media-library.png)
+
+### 9. Built-In MCP Server for AI Agents (`v1.1.0`)
+Connect Claude Code, Cursor, Antigravity, or Codex straight to your live CMS using either Streamable HTTP (`POST /mcp`) or the local stdio bridge (`zeeml-cms mcp`). Zero extra dependencies, zero `admin:full` exposure, and every write records an automatic revision snapshot plus an entry in Activity History.
+
+**Streamable HTTP config (recommended for running servers and Docker):**
+```json
+{
+  "mcpServers": {
+    "zeeml-cms": {
+      "url": "http://127.0.0.1:5090/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_API_KEY"
+      }
+    }
+  }
+}
+```
+
+**Local Stdio Bridge config (single binary):**
+```json
+{
+  "mcpServers": {
+    "zeeml-cms": {
+      "command": "zeeml-cms",
+      "args": ["mcp", "--url", "http://127.0.0.1:5090"],
+      "env": {
+        "ZEEML_CMS_TOKEN": "YOUR_API_KEY"
+      }
+    }
+  }
+}
+```
+
+Set `ZEEML_CMS_MCP_ENABLED=false` to disable `/mcp` on servers that do not need agent access.
 
 ---
 

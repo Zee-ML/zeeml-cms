@@ -75,11 +75,11 @@
 
 | Gate | Requirement | Status |
 |---|---|---|
-| **G1** | `https://releases.zeeml.com/cms/releases.json` live + Ed25519 signed `v1.0.0` | **DONE** (`HTTP 200` + valid Ed25519) |
+| **G1** | `https://releases.zeeml.com/cms/releases.json` live + Ed25519 signed `v1.1.0` | **DONE** (`HTTP 200` + valid Ed25519) |
 | **G2** | `zeeml.com/cms`, `/docs/cms-quickstart`, and GitHub Releases live (`200 OK`, 0 `.exe` links) | **DONE** (`7/7` Gate 2 suites + live `200 OK`) |
 | **G3** | Real production Ed25519 public key compiled into `updater.rs` | **DONE** (`7a947f030f10...`) |
 | **G4** | 4-platform release binaries + SHA-256 verified via GitHub Actions CI + R2 | **DONE** (`windows-x86_64`, `linux-x86_64`, `linux-aarch64`, `macos-arm64`) |
-| **G5** | Staging upgrade + rollback + Docker boot-time auto-migration tests | **DONE** (`56/56` Rust tests passing) |
-| **G6** | Production fail-closed auth + brute-force limiter + H1–H3 / M1–M3 | **DONE** (`56/56` tests) |
-| **G7** | Deploy isolation (`PROTECTED_PATTERNS`) + `3.19 MB` pure-Rust binary (under `4 MB`) | **DONE** (`0` forbidden strings) |
+| **G5** | Staging upgrade + rollback + Docker boot-time auto-migration tests | **DONE** (`61/61` Rust tests passing) |
+| **G6** | Production fail-closed auth + brute-force limiter + H1–H3 / M1–M3 + MCP RBAC | **DONE** (`61/61` tests) |
+| **G7** | Deploy isolation (`PROTECTED_PATTERNS`) + `3.71 MB` pure-Rust binary (with MCP) | **DONE** (`0` forbidden strings) |
 | **G8** | Official `Dockerfile` (`ZEEML_CMS_CONTAINER=1`) + thin wrappers (`npx`/`pip`/`VSX`) | **Dockerfile DONE**; `npx`/`pip`/`VSX` Phase 3 |
