@@ -232,6 +232,7 @@ impl Default for SiteLayout {
 pub struct SeoMeta {
     pub title: String,
     pub description: String,
+    #[serde(default)]
     pub canonical_path: String,
     #[serde(default)]
     pub robots: Option<String>,
@@ -244,9 +245,12 @@ pub struct SeoMeta {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ContentEntry {
+    #[serde(default)]
     pub id: String,
+    #[serde(default = "default_collection")]
     pub collection: String,
     pub slug: String,
+    #[serde(default = "default_entry_status")]
     pub status: EntryStatus,
     pub seo: SeoMeta,
     #[serde(default)]
@@ -273,13 +277,24 @@ pub struct ContentEntry {
     pub template_id: Option<String>,
     #[serde(default)]
     pub layout_overrides: Option<crate::page_templates::LayoutOverrides>,
+    #[serde(default)]
     pub blocks: Vec<Block>,
+    #[serde(default)]
     pub published_at: String,
+    #[serde(default)]
     pub updated_at: String,
 }
 
 pub fn default_locale() -> String {
     "en".to_string()
+}
+
+pub fn default_collection() -> String {
+    "pages".to_string()
+}
+
+pub fn default_entry_status() -> EntryStatus {
+    EntryStatus::Draft
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

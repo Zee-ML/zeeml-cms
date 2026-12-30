@@ -2157,7 +2157,50 @@ fn handle_api(
             }
         }
         ("POST", "/api/v1/entries") => match serde_json::from_slice::<ContentEntry>(body) {
-            Ok(entry) => {
+            Ok(mut entry) => {
+                let existing = storage.get_entry_by_slug(&entry.slug).ok().flatten();
+                let now = now_iso_utc();
+                if entry.id.trim().is_empty() {
+                    entry.id = existing
+                        .as_ref()
+                        .map(|e| e.id.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            let sanitized: String = entry
+                                .slug
+                                .trim_matches('/')
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect();
+                            let slug_token = sanitized.trim_matches('-');
+                            let base = if slug_token.is_empty() { "home" } else { slug_token };
+                            let millis = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis();
+                            format!("entry-{base}-{millis}")
+                        });
+                }
+                if entry.collection.trim().is_empty() {
+                    entry.collection = existing
+                        .as_ref()
+                        .map(|e| e.collection.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "pages".to_string());
+                }
+                if entry.seo.canonical_path.trim().is_empty() {
+                    entry.seo.canonical_path = entry.slug.clone();
+                }
+                if entry.published_at.trim().is_empty() {
+                    entry.published_at = existing
+                        .as_ref()
+                        .map(|e| e.published_at.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| now.clone());
+                }
+                if entry.updated_at.trim().is_empty() {
+                    entry.updated_at = now.clone();
+                }
                 if let AuthIdentity::AdminSession(u) = identity {
                     if u.role == "author" && entry.status == EntryStatus::Published {
                         return write_text(
@@ -2223,7 +2266,7 @@ fn handle_api(
                                 "rev_id": rev_id
                             }),
                         );
-                        let payload = json!({ "status": "ok", "slug": entry.slug, "rev_id": rev_id, "audit": audit }).to_string();
+                        let payload = json!({ "status": "ok", "id": entry.id, "slug": entry.slug, "rev_id": rev_id, "audit": audit, "entry": entry }).to_string();
                         write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
                     }
                     Err(err) => {
@@ -3679,6 +3722,91 @@ mod security_tests {
         let del_ok_resp = send_raw_http(&cfg, storage, &del_ok);
         assert!(del_ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {del_ok_resp}");
         assert!(del_ok_resp.contains(r#""deleted":true"#));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_post_entries_autofills_server_managed_fields() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_, full_tok) = storage
+            .create_api_token("Admin", "Full", "full_access", vec![], None)
+            .expect("create full token");
+
+        // 1. Minimal payload omits id, collection, status, canonical_path, blocks, published_at, updated_at
+        let minimal_body = r#"{"slug":"/api-minimal","seo":{"title":"Minimal API Page","description":"Server fills id, timestamps, collection, status, canonical_path, and blocks."}}"#;
+        let minimal_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{minimal_body}",
+            minimal_body.len()
+        );
+        let minimal_resp = send_raw_http(&cfg, Arc::clone(&storage), &minimal_req);
+        assert!(minimal_resp.starts_with("HTTP/1.1 200 OK"), "got: {minimal_resp}");
+        let body_str = minimal_resp.split("\r\n\r\n").nth(1).expect("http body");
+        let parsed: Value = serde_json::from_str(body_str).expect("valid json");
+        let gen_id = parsed["id"].as_str().expect("id string").to_string();
+        let gen_pub = parsed["entry"]["published_at"].as_str().expect("published_at").to_string();
+        let gen_upd = parsed["entry"]["updated_at"].as_str().expect("updated_at").to_string();
+        assert!(gen_id.starts_with("entry-api-minimal-"), "id={gen_id}");
+        assert!(!gen_pub.is_empty(), "published_at should be set");
+        assert!(!gen_upd.is_empty(), "updated_at should be set");
+        assert_eq!(parsed["entry"]["seo"]["canonical_path"], "/api-minimal");
+        assert_eq!(parsed["entry"]["collection"], "pages");
+        assert_eq!(parsed["entry"]["status"], "draft");
+
+        let stored = storage
+            .get_entry_by_slug("/api-minimal")
+            .expect("get entry")
+            .expect("entry exists");
+        assert_eq!(stored.id, gen_id);
+        assert_eq!(stored.published_at, gen_pub);
+        assert_eq!(stored.seo.canonical_path, "/api-minimal");
+        assert_eq!(stored.collection, "pages");
+        assert_eq!(stored.status, EntryStatus::Draft);
+        assert!(stored.blocks.is_empty());
+
+        // 2. README-style payload with collection, status, blocks, and no id/timestamps/canonical_path
+        let readme_body = r#"{"collection":"posts","slug":"/api-post","status":"published","seo":{"title":"API Post","description":"README-style post created without id or timestamps."},"blocks":[{"type":"rich_text","paragraphs":["Hello from the API."]}]}"#;
+        let readme_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{readme_body}",
+            readme_body.len()
+        );
+        let readme_resp = send_raw_http(&cfg, Arc::clone(&storage), &readme_req);
+        assert!(readme_resp.starts_with("HTTP/1.1 200 OK"), "got: {readme_resp}");
+        let stored_post = storage
+            .get_entry_by_slug("/api-post")
+            .expect("get post")
+            .expect("post exists");
+        assert_eq!(stored_post.collection, "posts");
+        assert_eq!(stored_post.status, EntryStatus::Published);
+        assert_eq!(stored_post.seo.canonical_path, "/api-post");
+        assert!(!stored_post.id.is_empty());
+        assert!(!stored_post.published_at.is_empty());
+        assert!(!stored_post.updated_at.is_empty());
+
+        // 3. Re-POSTing existing slug without id/published_at preserves original id and published_at
+        let update_body = r#"{"slug":"/api-minimal","seo":{"title":"Updated Minimal API Page","description":"Updated description while preserving server-managed id and published_at."}}"#;
+        let update_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{update_body}",
+            update_body.len()
+        );
+        let update_resp = send_raw_http(&cfg, Arc::clone(&storage), &update_req);
+        assert!(update_resp.starts_with("HTTP/1.1 200 OK"), "got: {update_resp}");
+        let updated = storage
+            .get_entry_by_slug("/api-minimal")
+            .expect("get updated")
+            .expect("updated exists");
+        assert_eq!(updated.id, gen_id);
+        assert_eq!(updated.published_at, gen_pub);
+        assert!(!updated.updated_at.is_empty());
+        assert_eq!(updated.seo.title, "Updated Minimal API Page");
+
+        // 4. Unknown fields still rejected (deny_unknown_fields preserved)
+        let bad_body = r#"{"slug":"/api-bad","seo":{"title":"Bad","description":"Unknown field test."},"unknown_extra":true}"#;
+        let bad_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        let bad_resp = send_raw_http(&cfg, storage, &bad_req);
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {bad_resp}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
