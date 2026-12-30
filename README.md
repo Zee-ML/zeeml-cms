@@ -3,8 +3,10 @@
 A lightweight (**under 4 MB**, ~3.2–4 MB across platforms), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API) with zero external runtime dependencies.
 
 ## Highlights
-- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.71 MB` Windows binary, ~`3.3–4.1 MB` across platforms, `417 KB` WebAssembly preview engine).
-- **Built-In MCP Server (`v1.1.0`):** Zero-dependency Model Context Protocol server embedded directly in the binary (`POST /mcp` Streamable HTTP + `zeeml-cms mcp` stdio bridge, plus offline `--direct` mode). Exposes 14 core tools (16 with optional AI sidecars) and 3 read-only resources for Claude Code, Cursor, Antigravity, and Codex while enforcing scoped API keys, audit logging, and revision rollback.
+- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.82 MB` Windows binary in `v1.2.0`, under `4 MB` across platforms, `417 KB` WebAssembly preview engine).
+- **Automated Live SEO & Crawler Intelligence (`v1.2.0`):** Pure-Rust local access log tailer (`ZEEML_CMS_ACCESS_LOG`) with cursor persistence and `logrotate` recovery, guided **Connect Live Server** wizard (VPS/Docker, free Cloudflare Worker, Next.js/Express SDK) with least-privilege `seo:ingest` tokens, daily official IPv4/IPv6 bot range sync, `CF-Connecting-IP` proxy diagnostics, 30-day SVG crawl trend chart, Search vs. AI split, avg/p95 TTFB, stale published pages, and crawl budget waste breakdown.
+- **Built-In MCP Server (`v1.1.0` / `v1.2.0`):** Zero-dependency Model Context Protocol server embedded directly in the binary (`POST /mcp` Streamable HTTP + `zeeml-cms mcp` stdio bridge, plus offline `--direct` mode). Exposes 15 core tools (17 with optional AI sidecars, including live crawler telemetry via `get_crawler_pulse`) and 3 read-only resources for Claude Code, Cursor, Antigravity, and Codex while enforcing scoped API keys, audit logging, and revision rollback.
+- **Strict ID-Only Integrations:** Validated measurement IDs and tokens with zero raw `<script>` injection (`0` bytes emitted when unset) for Google Analytics 4 (`GA4`), Google Tag Manager (`GTM`), Cloudflare Web Analytics, Microsoft Clarity, Plausible, and Umami (with global Do-Not-Track toggle), plus IndexNow (`/<key>.txt`), Bing verification, HMAC-SHA256 webhooks, and pure-Rust TLS SMTP.
 - **Dual-Mode Publishing:** Serves fast SEO-ready HTML pages, Markdown twins (`/<slug>.md`), `/sitemap.xml`, `/rss.xml`, `/llms.txt`, and a full `/api/v1/*` Headless REST API.
 - **Per-Page Layouts & Custom Templates (`v1.0.0`):** 6 built-in layout archetypes (`standard`, `editorial`, `docs-toc`, `brief`, `feature`, `landing`), hero-free native `<h1>` rendering, sticky `"On This Page"` TOC, dynamic `WebPage`/`BlogPosting`/`Article`/`TechArticle` JSON-LD, collection defaults, reusable custom `PageTemplate`s, and Site Health structural monotony advisories.
 - **Optional Writing & Audio Assistants (`v1.0.0`):** Fail-open sidecar proxies for Grammar Check, 4-mode Rewrite (`Clear`, `Concise`, `Natural`, `Formal`), Originality Check, and Text-to-Speech Audio Narration (saved to `/audio` with HTTP `206` Range streaming). Zero bloat when unconfigured.
@@ -148,6 +150,34 @@ Connect Claude Code, Cursor, Antigravity, or Codex straight to your live CMS usi
 
 Set `ZEEML_CMS_MCP_ENABLED=false` to disable `/mcp` on servers that do not need agent access.
 
+### 10. Automated Live SEO & Crawler Intelligence (`v1.2.0`)
+Eliminate manual access log uploads with four automatic ingestion modes paired with official IPv4 and IPv6 bot verification:
+- **Built-In Origin Capture:** Captures origin HTML, `.md`, redirect, and `404` bot hits with `CF-Connecting-IP` / `True-Client-IP` proxy resolution and a warning banner when proxy headers arrive without `ZEEML_CMS_TRUSTED_PROXIES`.
+- **VPS / Docker Local Log Tailer (`ZEEML_CMS_ACCESS_LOG`):** Tails Nginx/Apache Combined, Caddy JSON, and Cloudflare NDJSON logs with persisted cursors in `cms_crawl.redb` and automatic `logrotate` truncation/rename recovery.
+- **Free Cloudflare Worker Forwarder:** Generated inside **SEO & Search → Search & AI Visitors → Connect Live Server**, forwarding bot-only edge `HIT` and `MISS` requests asynchronously via `ctx.waitUntil()` using a strictly scoped `seo:ingest` API token.
+- **Headless SDKs & MCP Parity:** Copy-paste Next.js and Express middleware snippets plus the read-only `get_crawler_pulse` MCP tool (`15` core tools total).
+
+![ZeeML CMS Automated Live SEO and Crawler Intelligence](docs/screenshots/live-seo-crawler-pulse.png)
+
+**Example: Starting with the built-in access log tailer (native binary or Docker read-only bind mount):**
+```bash
+# Native VPS
+ZEEML_CMS_ACCESS_LOG=/var/log/nginx/access.log \
+  ZEEML_CMS_ACCESS_LOG_POLL_SECS=15 \
+  ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \
+  ./zeeml-cms start
+
+# Docker read-only log mount
+docker run -d --name zeeml-cms \
+  -p 127.0.0.1:5090:5090 \
+  -v zeeml_cms_data:/data \
+  -v /var/log/nginx/access.log:/logs/access.log:ro \
+  -e ZEEML_CMS_ACCESS_LOG=/logs/access.log \
+  -e ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \
+  -e ZEEML_CMS_SITE_URL=https://cms.example.com \
+  ghcr.io/zee-ml/zeeml-cms:v1.2.0
+```
+
 ---
 
 ## Quick Start
@@ -161,6 +191,9 @@ ZEEML_CMS_ENV=production ZEEML_CMS_HOST=127.0.0.1 ZEEML_CMS_PORT=5090 \
   ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \
   ZEEML_CMS_SITE_URL=https://cms.example.com \
   ./zeeml-cms start
+
+# Optional: enable built-in access log tailing for automated Live SEO reports (v1.2.0)
+ZEEML_CMS_ACCESS_LOG=/var/log/nginx/access.log ./zeeml-cms start
 
 # Optional: enable Writing & Audio Assistants sidecars (fail-open, env-only URLs)
 ZEEML_AI_URL=http://127.0.0.1:5077 ZEEML_TTS_URL=http://127.0.0.1:5079 ./zeeml-cms start

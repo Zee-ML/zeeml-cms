@@ -46,6 +46,12 @@ pub struct CmsConfig {
     pub update_manifest_url: String,
     /// Optional Ed25519 public key hex override for custom/staging release signing.
     pub update_pubkey_hex: Option<String>,
+    /// Comma-separated local Nginx/Apache/Caddy access log file paths for the built-in log tailer.
+    pub access_log_paths: Vec<PathBuf>,
+    /// Poll interval (seconds) for the built-in local access log tailer (5..=300).
+    pub access_log_poll_secs: u64,
+    /// Enable daily background sync of official search/AI bot IP ranges.
+    pub bot_ip_sync_enabled: bool,
 }
 
 impl CmsConfig {
@@ -133,6 +139,34 @@ impl CmsConfig {
         let update_pubkey_hex = std::env::var("ZEEML_CMS_UPDATE_PUBKEY")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let access_log_paths = std::env::var("ZEEML_CMS_ACCESS_LOG")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let access_log_poll_secs = std::env::var("ZEEML_CMS_ACCESS_LOG_POLL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15)
+            .clamp(5, 300);
+        let bot_ip_sync_enabled = std::env::var("ZEEML_CMS_BOT_IP_SYNC")
+            .ok()
+            .map(|v| {
+                let t = v.trim();
+                if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+                    false
+                } else if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
+                    true
+                } else {
+                    is_prod
+                }
+            })
+            .unwrap_or(is_prod);
 
         Self {
             host,
@@ -157,6 +191,9 @@ impl CmsConfig {
             mcp_enabled,
             update_manifest_url,
             update_pubkey_hex,
+            access_log_paths,
+            access_log_poll_secs,
+            bot_ip_sync_enabled,
         }
     }
 }

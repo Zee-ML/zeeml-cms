@@ -3,6 +3,7 @@ mod config;
 mod crawler_pulse;
 mod crypto;
 mod guardrails;
+mod log_tailer;
 mod mcp;
 mod media;
 mod server;

@@ -77,6 +77,9 @@ const state = {
   submissions: [],
   siteHealth: null,
   crawlerPulse: null,
+  seoSnippets: null,
+  seoWizardTab: 'vps_log_tailer',
+  seoIngestToken: '',
   wizardGoal: 'saas',
   wizardTheme: { ...VIBE_PRESETS[0], name: 'editorial-navy' },
   previewMode: 'html',
@@ -2315,33 +2318,164 @@ function renderSiteHealth() {
   });
 }
 
+function formatBytesShort(bytes) {
+  const b = Number(bytes || 0);
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
+function renderSeoWizardSnippet() {
+  const out = $('zcms-seo-snippet-out');
+  if (!out) return;
+  const snippets = state.seoSnippets || {};
+  let raw = snippets[state.seoWizardTab] || 'Loading setup snippet...';
+  if (state.seoIngestToken) {
+    raw = raw.replaceAll('<seo:ingest token>', state.seoIngestToken);
+  }
+  out.textContent = raw;
+}
+
+function fmtHits(n) {
+  const num = Number(n || 0);
+  return `${num} ${num === 1 ? 'hit' : 'hits'}`;
+}
+
+function renderPulseTrendSvg(series) {
+  if (!Array.isArray(series) || series.length === 0) {
+    return '<div class="zcms-muted">No daily crawl history recorded yet. Connect your VPS log tailer or Cloudflare Worker to populate 30-day trends.</div>';
+  }
+  const w = 720;
+  const h = 148;
+  const pad = 22;
+  const innerW = w - pad * 2;
+  const innerH = h - 34;
+  const multiYear = new Set(series.map((d) => String(d.date).slice(0, 4))).size > 1;
+  const maxVal = Math.max(1, ...series.map((d) => (d.search_verified || 0) + (d.ai_verified || 0) + (d.spoofed || 0) + (d.waste_hits || 0)));
+  const barW = Math.max(6, Math.min(26, Math.floor(innerW / series.length) - 4));
+  const step = innerW / series.length;
+  const bars = series.map((d, i) => {
+    const x = Math.round(pad + i * step + (step - barW) / 2);
+    let y = 12 + innerH;
+    const segs = [
+      [d.search_verified || 0, '#1B2F7A'],
+      [d.ai_verified || 0, '#0E7490'],
+      [d.spoofed || 0, '#D97706'],
+      [d.waste_hits || 0, '#DC2626']
+    ];
+    const rects = segs.map(([val, color]) => {
+      if (!val) return '';
+      const bh = Math.max(2, Math.round((val / maxVal) * innerH));
+      y -= bh;
+      return `<rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="2" fill="${color}"><title>${escapeAttr(d.date)}: ${val}</title></rect>`;
+    }).join('');
+    const showLbl = series.length <= 10 || i === 0 || i === series.length - 1 || i % Math.ceil(series.length / 6) === 0;
+    const labelText = multiYear ? String(d.date).slice(2) : String(d.date).slice(5);
+    const lbl = showLbl ? `<text x="${x + barW / 2}" y="${h - 4}" text-anchor="middle" font-size="9" fill="#64748B">${escapeAttr(labelText)}</text>` : '';
+    return rects + lbl;
+  }).join('');
+  return `<svg viewBox="0 0 ${w} ${h}" class="zcms-trend-svg" role="img" aria-label="Daily crawler traffic trend">${bars}</svg>`;
+}
+
 function renderCrawlerPulse() {
   const p = state.crawlerPulse;
   if (!p) return;
+  const d = p.diagnostics || {};
+  const srcs = p.sources || {};
+
+  const warnEl = $('zcms-pulse-proxy-warn');
+  if (warnEl) {
+    if (d.proxy_trust_warning) {
+      warnEl.style.display = 'block';
+      warnEl.textContent = 'Proxy headers detected while ZEEML_CMS_TRUSTED_PROXIES is empty. Real Googlebot/Bingbot IPs may appear spoofed until you set ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1.';
+    } else {
+      warnEl.style.display = 'none';
+    }
+  }
+
+  const srcEl = $('zcms-pulse-sources');
+  if (srcEl) {
+    const syncText = d.bot_ranges_last_synced_epoch
+      ? `Synced (${d.bot_ranges_cidr_count || 0} CIDRs)`
+      : `Built-in (${d.bot_ranges_cidr_count || 0} CIDRs)`;
+    const tailerPill = d.tailer_enabled
+      ? (d.tailer_last_error ? `is-warn` : `is-ok`)
+      : '';
+    const cfHits = srcs.cloudflare_worker || 0;
+    const sdkHits = srcs.sdk_middleware || 0;
+    const originHits = srcs.live_middleware || 0;
+    const tailHits = srcs.log_tailer || 0;
+    srcEl.innerHTML = [
+      `<span class="zcms-source-pill is-ok">Origin Live: ${originHits}</span>`,
+      `<span class="zcms-source-pill ${tailerPill}">VPS Log Tailer: ${d.tailer_enabled ? fmtHits(tailHits) : 'Off'}</span>`,
+      `<span class="zcms-source-pill ${cfHits > 0 ? 'is-ok' : ''}">Cloudflare Edge: ${cfHits > 0 ? fmtHits(cfHits) : 'Not Connected'}</span>`,
+      `<span class="zcms-source-pill ${sdkHits > 0 ? 'is-ok' : ''}">Headless SDK: ${sdkHits > 0 ? fmtHits(sdkHits) : 'Not Connected'}</span>`,
+      `<span class="zcms-source-pill ${d.bot_ranges_last_synced_epoch ? 'is-ok' : ''}">Bot IP DB: ${escapeAttr(syncText)}</span>`
+    ].join('');
+  }
+
+  const verPct = p.total_crawler_hits > 0 ? `${Math.round((p.verified_hits / p.total_crawler_hits) * 100)}%` : '0%';
+  const edgePct = p.edge_cache_total > 0 ? `${Math.round((p.edge_cache_hits / p.edge_cache_total) * 100)}%` : '—';
   $('zcms-pulse-kpis').innerHTML = [
-    ['Total Crawler Hits', String(p.total_crawler_hits)],
-    ['Verified Crawlers', String(p.verified_hits)],
+    ['Total Hits', String(p.total_crawler_hits)],
+    ['Verified', `${p.verified_hits} (${verPct})`],
+    ['Search / AI', `${p.search_bot_hits || 0} / ${p.ai_bot_hits || 0}`],
+    ['Bandwidth', formatBytesShort(p.total_bytes_sent || 0)],
+    ['Avg / p95 TTFB', `${p.avg_ttfb_ms || 0} / ${p.p95_ttfb_ms || 0} ms`],
+    ['Edge Cache Hit', edgePct],
     ['Spoofed Alerts', String(p.spoof_suspected_hits)],
-    ['Budget Waste (4xx/3xx)', String(p.crawl_budget_waste_hits)],
-    ['Never Visited Pages', String(p.never_visited_published.length)]
+    ['Budget Waste', String(p.crawl_budget_waste_hits)]
   ].map(([k, v]) => `<div class="zcms-kpi"><span>${k}</span><strong>${v}</strong></div>`).join('');
+
+  if ($('zcms-pulse-trend')) {
+    $('zcms-pulse-trend').innerHTML = renderPulseTrendSvg(p.daily_series || []);
+  }
 
   $('zcms-pulse-families').innerHTML = (p.by_family || []).map((f) => `<tr>
     <td><strong>${escapeAttr(f.family)}</strong></td>
+    <td><span class="zcms-tag">${escapeAttr(f.category || 'search')}</span></td>
     <td>${f.total}</td>
     <td>${f.verified}</td>
     <td>${f.spoofed}</td>
     <td>${f.waste_hits}</td>
-  </tr>`).join('') || '<tr><td colspan="5" class="zcms-muted">No crawler visits recorded yet.</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="6" class="zcms-muted">No crawler visits recorded yet.</td></tr>';
 
-  $('zcms-pulse-unvisited').innerHTML = (p.never_visited_published || []).length
-    ? p.never_visited_published.map((s) => `<div class="zcms-issue is-warning">${escapeAttr(s)} — no verified crawler visits yet</div>`).join('')
-    : '<div class="zcms-issue">Every published page has been visited by crawlers.</div>';
+  const wb = p.waste_breakdown || {};
+  if ($('zcms-pulse-waste-breakdown')) {
+    $('zcms-pulse-waste-breakdown').innerHTML = [
+      ['404 Not Found', wb.status_404 || 0],
+      ['301/302 Redirects', wb.status_3xx || 0],
+      ['5xx Errors', wb.status_5xx || 0],
+      ['Other 4xx', wb.other_4xx || 0],
+      ['Spoofed Bots', wb.spoofed_hits || 0]
+    ].map(([k, v]) => `<div class="zcms-waste-pill"><span>${k}</span><strong>${v}</strong></div>`).join('');
+  }
+
+  const unvis = [];
+  for (const s of (p.never_visited_published || [])) {
+    unvis.push(`<div class="zcms-issue is-warning"><strong>Never visited:</strong> ${escapeAttr(s)}</div>`);
+  }
+  for (const st of (p.stale_published || []).slice(0, 8)) {
+    const cls = st.days_since_visit >= 14 ? 'is-warning' : '';
+    unvis.push(`<div class="zcms-issue ${cls}"><strong>${escapeAttr(st.path)}:</strong> last Googlebot ${st.days_since_visit}d ago (${fmtHits(st.total_hits)})</div>`);
+  }
+  $('zcms-pulse-unvisited').innerHTML = unvis.join('') || '<div class="zcms-issue">All published pages have fresh crawler visits.</div>';
 
   const pathHtml = [];
-  for (const w of (p.waste_paths || []).slice(0, 6)) pathHtml.push(`<div class="zcms-issue is-error"><strong>Waste HTTP ${w.last_status}:</strong> ${escapeAttr(w.path)} (${w.hits} hits)</div>`);
-  for (const t of (p.top_crawled_paths || []).slice(0, 6)) pathHtml.push(`<div class="zcms-issue"><strong>HTTP ${t.last_status}:</strong> ${escapeAttr(t.path)} (${t.hits} hits)</div>`);
-  $('zcms-pulse-paths').innerHTML = pathHtml.join('') || '<div class="zcms-muted">Import logs or receive crawler traffic to populate route pulse.</div>';
+  for (const sp of (p.slow_paths || []).slice(0, 5)) {
+    const isSlow = Number(sp.avg_ttfb_ms || 0) >= 300;
+    const cls = isSlow ? 'is-warning' : '';
+    const lbl = isSlow ? 'Slow' : 'Latency';
+    pathHtml.push(`<div class="zcms-issue ${cls}"><strong>${lbl} ${sp.avg_ttfb_ms} ms avg (max ${sp.max_ttfb_ms}):</strong> ${escapeAttr(sp.path)} (${fmtHits(sp.hits)})</div>`);
+  }
+  for (const w of (p.waste_paths || []).slice(0, 5)) {
+    pathHtml.push(`<div class="zcms-issue is-error"><strong>Waste HTTP ${w.last_status}:</strong> ${escapeAttr(w.path)} (${fmtHits(w.hits)})</div>`);
+  }
+  for (const t of (p.top_crawled_paths || []).slice(0, 5)) {
+    const ms = t.avg_ttfb_ms ? ` · ${t.avg_ttfb_ms} ms` : '';
+    pathHtml.push(`<div class="zcms-issue"><strong>HTTP ${t.last_status}:</strong> ${escapeAttr(t.path)} (${fmtHits(t.hits)}${ms})</div>`);
+  }
+  $('zcms-pulse-paths').innerHTML = pathHtml.join('') || '<div class="zcms-muted">Connect a live log source or receive crawler traffic to populate route pulse.</div>';
 }
 
 async function refreshAll(selectSlug = null) {
@@ -3720,6 +3854,73 @@ function wireEvents() {
 
   $('zcms-refresh-health').addEventListener('click', () => refreshAll());
   $('zcms-refresh-pulse').addEventListener('click', () => refreshAll());
+  $('zcms-connect-live-seo')?.addEventListener('click', async () => {
+    const wiz = $('zcms-seo-wizard');
+    if (!wiz) return;
+    const opening = wiz.style.display === 'none';
+    wiz.style.display = opening ? 'block' : 'none';
+    if (opening && !state.seoSnippets) {
+      const res = await apiJson('/api/v1/seo/setup-snippets');
+      if (res.status === 'ok') {
+        state.seoSnippets = res.snippets || {};
+      }
+    }
+    if (opening) renderSeoWizardSnippet();
+  });
+  $('zcms-close-seo-wizard')?.addEventListener('click', () => {
+    const wiz = $('zcms-seo-wizard');
+    if (wiz) wiz.style.display = 'none';
+  });
+  document.querySelectorAll('#zcms-seo-wizard-tabs [data-seo-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#zcms-seo-wizard-tabs [data-seo-tab]').forEach((b) => b.classList.remove('is-selected'));
+      btn.classList.add('is-selected');
+      state.seoWizardTab = btn.dataset.seoTab;
+      renderSeoWizardSnippet();
+    });
+  });
+  $('zcms-copy-seo-snippet')?.addEventListener('click', async () => {
+    const txt = $('zcms-seo-snippet-out')?.textContent || '';
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast('Copied live SEO snippet');
+    } catch (_) {
+      showToast('Select and copy the snippet manually');
+    }
+  });
+  $('zcms-gen-seo-token')?.addEventListener('click', async () => {
+    const res = await apiJson('/api/v1/tokens', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'SEO Live Log Ingest',
+        description: 'Scoped crawler log ingestion for Cloudflare Worker or headless SDK',
+        scope: 'custom',
+        permissions: ['seo:ingest']
+      })
+    });
+    if (res.status === 'ok' && res.plain_token) {
+      state.seoIngestToken = res.plain_token;
+      const b = $('zcms-seo-token-banner');
+      if (b) {
+        b.style.display = 'block';
+        b.textContent = 'Created scoped seo:ingest token (can ONLY submit crawler logs; blocked from pages, media, and users). Copy it now — it is inserted below and shown once.';
+      }
+      renderSeoWizardSnippet();
+      showToast('Scoped seo:ingest token created');
+    } else {
+      showToast(res.error || 'Could not create token (requires Super Admin)');
+    }
+  });
+  $('zcms-sync-bot-ips')?.addEventListener('click', async () => {
+    showToast('Syncing official bot IP ranges...');
+    const res = await apiJson('/api/v1/seo/bot-ranges/refresh', { method: 'POST' });
+    if (res.status === 'ok' && res.sync) {
+      showToast(`Bot IP sync: ${res.sync.feeds_ok} feeds OK, ${res.sync.total_cidrs} CIDRs loaded`);
+      await refreshAll();
+    } else {
+      showToast(res.error || 'Bot IP sync failed');
+    }
+  });
   $('zcms-log-sample').addEventListener('click', () => {
     $('zcms-log-input').value = [
       '66.249.66.1 - - [25/Dec/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0 (compatible; Googlebot/2.1)"',

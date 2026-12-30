@@ -34,6 +34,7 @@ const COMPONENTS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("cont
 const AUDIT_LOGS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("audit_logs");
 const TRANSFER_TOKENS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("transfer_tokens");
 const CRAWL_EVENTS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("crawl_events");
+const CRAWL_META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("crawl_meta");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrawlEvent {
@@ -48,10 +49,22 @@ pub struct CrawlEvent {
     pub spoof_suspected: bool,
     #[serde(default = "default_crawl_source")]
     pub source: String,
+    #[serde(default = "default_http_method")]
+    pub method: String,
+    #[serde(default)]
+    pub bytes_sent: u64,
+    #[serde(default)]
+    pub ttfb_ms: u32,
+    #[serde(default)]
+    pub cache_status: String,
 }
 
 fn default_crawl_source() -> String {
     "live_middleware".to_string()
+}
+
+fn default_http_method() -> String {
+    "GET".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +543,7 @@ impl CmsStorage {
         let cw = self.crawl_db.begin_write().map_err(|e| e.to_string())?;
         {
             let _ = cw.open_table(CRAWL_EVENTS_TABLE).map_err(|e| e.to_string())?;
+            let _ = cw.open_table(CRAWL_META_TABLE).map_err(|e| e.to_string())?;
         }
         cw.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -2311,19 +2325,39 @@ impl CmsStorage {
         Ok(events.len())
     }
 
+    pub fn get_crawl_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let r = self.crawl_db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(CRAWL_META_TABLE).map_err(|e| e.to_string())?;
+        Ok(table
+            .get(key)
+            .map_err(|e| e.to_string())?
+            .map(|v| v.value().to_string()))
+    }
+
+    pub fn set_crawl_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let w = self.crawl_db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = w.open_table(CRAWL_META_TABLE).map_err(|e| e.to_string())?;
+            table.insert(key, value).map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_crawl_events(&self, limit: usize) -> Result<Vec<CrawlEvent>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let r = self.crawl_db.begin_read().map_err(|e| e.to_string())?;
         let table = r.open_table(CRAWL_EVENTS_TABLE).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for item in table.iter().map_err(|e| e.to_string())? {
+        for item in table.iter().map_err(|e| e.to_string())?.rev().take(limit) {
             let (_, val) = item.map_err(|e| e.to_string())?;
             if let Ok(ev) = serde_json::from_str::<CrawlEvent>(val.value()) {
                 out.push(ev);
             }
         }
-        if out.len() > limit {
-            out = out.split_off(out.len() - limit);
-        }
+        out.reverse();
         Ok(out)
     }
 

@@ -236,7 +236,7 @@ fn required_perm_for_tool(name: &str) -> Option<&'static str> {
         | "restore_revision"
         | "ai_grammar_or_rewrite"
         | "ai_originality_check" => Some("entries:write"),
-        "audit_page_seo" | "get_site_health" => Some("seo:read"),
+        "audit_page_seo" | "get_site_health" | "get_crawler_pulse" => Some("seo:read"),
         "upsert_page_template" | "upsert_redirect" => Some("settings:write"),
         _ => None,
     }
@@ -392,6 +392,14 @@ fn build_tool_catalog(cfg: &CmsConfig) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "get_crawler_pulse",
+            "description": "Get live search and AI crawler telemetry: verified vs spoofed hits, daily trends, slowest bot URLs, crawl budget waste breakdown, stale published pages, and ingestion diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
             "name": "list_redirects",
             "description": "List all configured 301/302 URL redirect rules.",
             "inputSchema": {
@@ -515,6 +523,7 @@ fn handle_tools_call(
         "restore_revision" => exec_restore_revision(storage, identity, &args),
         "audit_page_seo" => exec_audit_page_seo(cfg, storage, &args),
         "get_site_health" => exec_get_site_health(cfg, storage),
+        "get_crawler_pulse" => exec_get_crawler_pulse(cfg, storage),
         "list_redirects" => exec_list_redirects(storage),
         "upsert_redirect" => exec_upsert_redirect(storage, identity, &args),
         "list_page_templates" => exec_list_page_templates(storage),
@@ -1048,6 +1057,23 @@ fn exec_get_site_health(cfg: &CmsConfig, storage: &CmsStorage) -> Value {
         &custom_tpls,
     );
     tool_ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+}
+
+fn exec_get_crawler_pulse(cfg: &CmsConfig, storage: &CmsStorage) -> Value {
+    let events = storage.list_crawl_events(10_000).unwrap_or_default();
+    let published_slugs: Vec<String> = storage
+        .list_entries()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.status == EntryStatus::Published)
+        .map(|e| e.slug)
+        .collect();
+    let pulse = crate::crawler_pulse::build_crawler_pulse_with_diagnostics(
+        &events,
+        &published_slugs,
+        crate::server::current_crawler_diagnostics(cfg),
+    );
+    tool_ok(serde_json::to_value(pulse).unwrap_or_else(|_| json!({})))
 }
 
 fn exec_list_redirects(storage: &CmsStorage) -> Value {
@@ -1727,6 +1753,9 @@ mod tests {
             mcp_enabled: true,
             update_manifest_url: "https://releases.zeeml.com/cms/releases.json".to_string(),
             update_pubkey_hex: None,
+            access_log_paths: Vec::new(),
+            access_log_poll_secs: 15,
+            bot_ip_sync_enabled: false,
         };
         (cfg, storage, dir)
     }
@@ -1781,12 +1810,12 @@ mod tests {
 
         let r1 = call(&cfg_no_ai, &store1, &id, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
         let names1: Vec<&str> = r1["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names1.len(), 14);
+        assert_eq!(names1.len(), 15);
         assert!(!names1.contains(&"ai_grammar_or_rewrite"));
 
         let r2 = call(&cfg_ai, &store2, &id, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
         let names2: Vec<&str> = r2["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names2.len(), 16);
+        assert_eq!(names2.len(), 17);
         assert!(names2.contains(&"ai_grammar_or_rewrite"));
         assert!(names2.contains(&"ai_originality_check"));
 

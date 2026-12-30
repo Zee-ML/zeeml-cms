@@ -324,7 +324,34 @@ fn parse_url(url: &str, require_https: bool) -> Result<(bool, String, u16, Strin
     Ok((is_https, host, port, if clean_path.is_empty() { "/".to_string() } else { clean_path }))
 }
 
-fn fetch_bytes_http(
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("Malformed chunked HTTP response".to_string());
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("Invalid chunk size '{size_hex}'"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            return Err("Truncated chunked HTTP response".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn fetch_bytes_http(
     url: &str,
     max_bytes: usize,
     require_https: bool,
@@ -397,7 +424,20 @@ fn fetch_bytes_http(
     if status != 200 {
         return Err(format!("Update server '{host}' returned HTTP {status}. Please try again in a few minutes or check your release feed URL."));
     }
-    let body = raw[split_pos + 4..].to_vec();
+    let is_chunked = header_str.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let raw_body = &raw[split_pos + 4..];
+    let body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
     if body.len() > max_bytes {
         return Err(format!("Downloaded update payload exceeds {max_bytes} byte limit"));
     }

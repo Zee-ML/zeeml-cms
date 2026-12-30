@@ -62,20 +62,38 @@ pub fn redact_ip_zdr(raw_ip: &str) -> String {
 /// Classifies known search/AI crawler user-agent families for Crawler Pulse rollups.
 pub fn classify_crawler_ua(user_agent: &str) -> Option<&'static str> {
     let ua = user_agent.to_ascii_lowercase();
-    if ua.contains("googlebot") {
+    if ua.contains("googlebot")
+        || ua.contains("google-inspectiontool")
+        || ua.contains("googleother")
+        || ua.contains("adsbot-google")
+    {
         Some("googlebot")
-    } else if ua.contains("bingbot") {
+    } else if ua.contains("bingbot") || ua.contains("adidxbot") || ua.contains("bingpreview") {
         Some("bingbot")
-    } else if ua.contains("gptbot") || ua.contains("oai-searchbot") {
-        Some("openai_crawler")
-    } else if ua.contains("claudebot") || ua.contains("anthropic-ai") {
-        Some("anthropic_crawler")
-    } else if ua.contains("perplexitybot") {
-        Some("perplexity_crawler")
     } else if ua.contains("applebot") {
         Some("applebot")
+    } else if ua.contains("duckduckbot") {
+        Some("duckduckbot")
+    } else if ua.contains("yandexbot") {
+        Some("yandexbot")
+    } else if ua.contains("gptbot") || ua.contains("oai-searchbot") || ua.contains("chatgpt-user") {
+        Some("openai_crawler")
+    } else if ua.contains("claudebot") || ua.contains("claude-web") || ua.contains("anthropic-ai") {
+        Some("anthropic_crawler")
+    } else if ua.contains("perplexitybot") || ua.contains("perplexity-user") {
+        Some("perplexity_crawler")
+    } else if ua.contains("meta-externalagent") || ua.contains("meta-externalfetcher") {
+        Some("meta_crawler")
     } else {
         None
+    }
+}
+
+/// Groups bot families into `"ai"` vs `"search"` for side-by-side analytics rollups.
+pub fn classify_bot_category(bot_family: &str) -> &'static str {
+    match bot_family {
+        "openai_crawler" | "anthropic_crawler" | "perplexity_crawler" | "meta_crawler" => "ai",
+        _ => "search",
     }
 }
 

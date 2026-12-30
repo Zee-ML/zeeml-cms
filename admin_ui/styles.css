@@ -720,3 +720,53 @@ label, input, textarea, select, .zcms-card, .zcms-block-card { min-width: 0; max
   .zcms-span-2, .zcms-span-3 { grid-column: span 1; }
   .zcms-row-between { flex-wrap: wrap; }
 }
+
+.zcms-pulse-banner {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+  border-radius: 8px;
+  padding: 0.7rem 0.9rem;
+  margin-bottom: 0.85rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+.zcms-source-strip { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.85rem; }
+.zcms-source-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.zcms-source-pill.is-ok { border-color: #16a34a; color: #166534; background: #f0fdf4; }
+.zcms-source-pill.is-warn { border-color: #d97706; color: #92400e; background: #fffbeb; }
+.zcms-trend-wrap { width: 100%; overflow-x: auto; }
+.zcms-trend-svg { width: 100%; max-height: 165px; display: block; }
+.zcms-pulse-legend { display: flex; flex-wrap: wrap; gap: 0.75rem; font-size: 0.78rem; align-items: center; }
+.zcms-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+.zcms-dot-search { background: #1B2F7A; }
+.zcms-dot-ai { background: #0E7490; }
+.zcms-dot-spoof { background: #D97706; }
+.zcms-dot-waste { background: #DC2626; }
+.zcms-waste-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.5rem; margin-top: 0.5rem; }
+.zcms-waste-pill { border: 1px solid var(--border); border-radius: 8px; padding: 0.55rem 0.65rem; display: flex; flex-direction: column; gap: 0.15rem; font-size: 0.78rem; color: var(--muted); }
+.zcms-waste-pill strong { font-size: 1.1rem; color: var(--text); }
+.zcms-pulse-actions { flex-wrap: nowrap; flex-shrink: 0; }
+#zcms-pulse-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#zcms-pulse-kpis .zcms-kpi strong { white-space: nowrap; }
+#tab-crawler-pulse .zcms-two-col { align-items: start; }
+@media (max-width: 960px) {
+  .zcms-waste-grid { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+}
+@media (max-width: 820px) {
+  .zcms-pulse-actions { flex-wrap: wrap; }
+  #zcms-pulse-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  #zcms-pulse-kpis { grid-template-columns: 1fr; }
+}

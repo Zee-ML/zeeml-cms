@@ -1,7 +1,11 @@
 use crate::ai::{self, AiSlotGuard};
 use crate::config::CmsConfig;
-use crate::crawler_pulse::{build_crawl_event, build_crawler_pulse, parse_access_logs};
+use crate::crawler_pulse::{
+    bot_ranges_meta, build_crawl_event_rich, build_crawler_pulse_with_diagnostics,
+    load_cached_bot_ranges, parse_access_logs, sync_official_bot_ranges, CrawlerDiagnostics,
+};
 use crate::guardrails::{constant_time_eq, is_same_origin_csrf_safe};
+use crate::log_tailer::{spawn_log_tailer, LogTailerStatus};
 use crate::media::decode_base64;
 use crate::smtp::send_smtp_email;
 use crate::storage::{
@@ -14,7 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
@@ -41,11 +45,84 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+static PROXY_TRUST_WARNING: AtomicBool = AtomicBool::new(false);
+static LOG_TAILER_STATUS: OnceLock<Arc<Mutex<LogTailerStatus>>> = OnceLock::new();
+
+fn get_log_tailer_status() -> Arc<Mutex<LogTailerStatus>> {
+    Arc::clone(LOG_TAILER_STATUS.get_or_init(|| Arc::new(Mutex::new(LogTailerStatus::default()))))
+}
+
+pub(crate) fn current_crawler_diagnostics(cfg: &CmsConfig) -> CrawlerDiagnostics {
+    let tailer = get_log_tailer_status()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let (synced_epoch, cidr_count) = bot_ranges_meta();
+    CrawlerDiagnostics {
+        proxy_trust_warning: PROXY_TRUST_WARNING.load(Ordering::Relaxed),
+        trusted_proxies_configured: cfg.trusted_proxies.len(),
+        tailer_enabled: !cfg.access_log_paths.is_empty(),
+        tailer_paths: cfg
+            .access_log_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect(),
+        tailer_last_poll_epoch: tailer.last_poll_epoch,
+        tailer_lines_read: tailer.total_lines_read,
+        tailer_events_ingested: tailer.total_events_ingested,
+        tailer_last_error: tailer.last_error,
+        bot_ranges_last_synced_epoch: synced_epoch,
+        bot_ranges_cidr_count: cidr_count,
+        bot_ip_sync_enabled: cfg.bot_ip_sync_enabled,
+    }
+}
+
 pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr)
         .map_err(|e| format!("Failed binding {addr} (strict port binding): {e}"))?;
     let active_conns = Arc::new(AtomicUsize::new(0));
+
+    // Load cached official bot IP ranges into memory before serving traffic
+    load_cached_bot_ranges(&storage);
+
+    // Optional built-in pure-Rust access log tailer (ZEEML_CMS_ACCESS_LOG)
+    let tailer_status = get_log_tailer_status();
+    if !cfg.access_log_paths.is_empty() {
+        if let Ok(mut st) = tailer_status.lock() {
+            st.enabled = true;
+            st.paths = cfg
+                .access_log_paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+        }
+        spawn_log_tailer(
+            cfg.access_log_paths.clone(),
+            cfg.access_log_poll_secs,
+            Arc::clone(&storage),
+            Arc::clone(&tailer_status),
+        );
+    }
+
+    // Optional daily official bot IP feed sync (strictly allowlisted HTTPS feeds)
+    if cfg.bot_ip_sync_enabled {
+        let sync_store = Arc::clone(&storage);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            loop {
+                let (last_sync, _) = bot_ranges_meta();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if last_sync.map(|t| now.saturating_sub(t) >= 86_400).unwrap_or(true) {
+                    let _ = sync_official_bot_ranges(&sync_store);
+                }
+                std::thread::sleep(Duration::from_secs(86_400));
+            }
+        });
+    }
 
     // P2 Background Scheduled Publish / Unpublish worker (checks every 30s)
     {
@@ -67,11 +144,13 @@ pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String
         }
     );
     println!(
-        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | TrustedProxies: {} | MCP={} | AI={} | TTS={}",
+        "[zeeml-cms] Mode: {} | MaxConns: {} | Timeout: {}s | TrustedProxies: {} | LogTailer: {} | BotIPSync: {} | MCP={} | AI={} | TTS={}",
         if cfg.is_prod { "production" } else { "development" },
         cfg.max_concurrent_conns,
         cfg.socket_timeout_secs,
         cfg.trusted_proxies.len(),
+        if cfg.access_log_paths.is_empty() { "off" } else { "on" },
+        if cfg.bot_ip_sync_enabled { "on" } else { "off" },
         if cfg.mcp_enabled { "on" } else { "off" },
         cfg.ai_sidecar_url.as_deref().unwrap_or("disabled"),
         cfg.tts_sidecar_url.as_deref().unwrap_or("disabled")
@@ -403,6 +482,9 @@ fn required_permission(method: &str, path: &str) -> &'static str {
     if path.starts_with("/api/v1/media") {
         return if is_write { "media:write" } else { "entries:read" };
     }
+    if path == "/api/v1/seo/logs/ingest" && is_write {
+        return "seo:ingest";
+    }
     if path.starts_with("/api/v1/seo/") {
         return if is_write { "seo:write" } else { "seo:read" };
     }
@@ -470,7 +552,9 @@ fn token_allows(tok: &ApiToken, method: &str, path: &str) -> bool {
     match tok.scope.as_str() {
         "full_access" => true,
         "read_only" => !is_write && req_perm != "admin:full" && req_perm != "webhooks:manage",
-        "custom" => tok.permissions.iter().any(|p| p == req_perm || p == "*"),
+        "custom" => tok.permissions.iter().any(|p| {
+            p == req_perm || p == "*" || (req_perm == "seo:ingest" && p == "seo:write")
+        }),
         _ => false,
     }
 }
@@ -565,22 +649,23 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Lin
 }
 
 /// Resolves the effective client IP for login rate limiting and crawl analytics.
-/// Only trusts `X-Real-IP` / `X-Forwarded-For` when the direct TCP peer is explicitly
-/// listed in `ZEEML_CMS_TRUSTED_PROXIES`. Prefers `X-Real-IP` (set directly by Nginx/Caddy
-/// to `$remote_addr`), or selects the rightmost untrusted IP in `X-Forwarded-For` so
-/// client-prepended leftmost spoofed headers cannot bypass rate limiting.
+/// Only trusts `CF-Connecting-IP` / `True-Client-IP` / `X-Real-IP` / `X-Forwarded-For`
+/// when the direct TCP peer is explicitly listed in `ZEEML_CMS_TRUSTED_PROXIES`.
 fn resolve_client_ip(
     socket_ip: Option<std::net::IpAddr>,
     trusted_proxies: &[std::net::IpAddr],
     xff: Option<&str>,
     x_real_ip: Option<&str>,
+    cf_connecting_ip: Option<&str>,
+    true_client_ip: Option<&str>,
 ) -> String {
     let peer_is_trusted = socket_ip
         .map(|ip| trusted_proxies.contains(&ip))
         .unwrap_or(false);
     if peer_is_trusted {
-        if let Some(real) = x_real_ip.map(|s| s.trim()) {
-            if let Ok(parsed) = real.parse::<std::net::IpAddr>() {
+        for candidate in [cf_connecting_ip, true_client_ip, x_real_ip].into_iter().flatten() {
+            let trimmed = candidate.trim();
+            if let Ok(parsed) = trimmed.parse::<std::net::IpAddr>() {
                 if !trusted_proxies.contains(&parsed) {
                     return parsed.to_string();
                 }
@@ -605,6 +690,7 @@ pub(crate) fn handle_connection(
     cfg: &CmsConfig,
     storage: Arc<CmsStorage>,
 ) -> Result<(), std::io::Error> {
+    let req_started = Instant::now();
     let timeout = Duration::from_secs(cfg.socket_timeout_secs);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -638,6 +724,9 @@ pub(crate) fn handle_connection(
     let mut host_header: Option<String> = None;
     let mut xff_header: Option<String> = None;
     let mut x_real_ip_header: Option<String> = None;
+    let mut cf_connecting_ip_header: Option<String> = None;
+    let mut true_client_ip_header: Option<String> = None;
+    let mut cf_cache_status_header: Option<String> = None;
     let mut header_count: usize = 0;
 
     loop {
@@ -678,8 +767,23 @@ pub(crate) fn handle_connection(
                 xff_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("x-real-ip") {
                 x_real_ip_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("cf-connecting-ip") {
+                cf_connecting_ip_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("true-client-ip") {
+                true_client_ip_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("cf-cache-status") {
+                cf_cache_status_header = Some(val.to_string());
             }
         }
+    }
+
+    if cfg.trusted_proxies.is_empty()
+        && (cf_connecting_ip_header.is_some()
+            || true_client_ip_header.is_some()
+            || x_real_ip_header.is_some()
+            || xff_header.is_some())
+    {
+        PROXY_TRUST_WARNING.store(true, Ordering::Relaxed);
     }
 
     let peer_ip = resolve_client_ip(
@@ -687,6 +791,8 @@ pub(crate) fn handle_connection(
         &cfg.trusted_proxies,
         xff_header.as_deref(),
         x_real_ip_header.as_deref(),
+        cf_connecting_ip_header.as_deref(),
+        true_client_ip_header.as_deref(),
     );
 
     // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
@@ -1080,7 +1186,17 @@ pub(crate) fn handle_connection(
     // 5. Redirect rules (301/302/410) before SSR lookup
     if method == "GET" {
         if let Ok(Some(rule)) = storage.get_redirect(path) {
-            record_bot_hit(&storage, &user_agent, &peer_ip, path, rule.status_code);
+            record_bot_hit(
+                &storage,
+                &user_agent,
+                &peer_ip,
+                path,
+                rule.status_code,
+                method,
+                0,
+                req_started.elapsed().as_millis() as u32,
+                cf_cache_status_header.as_deref().unwrap_or("ORIGIN"),
+            );
             if rule.status_code == 410 {
                 return write_text(&mut stream, 410, "text/plain; charset=utf-8", "410 Gone", true, None);
             }
@@ -1110,11 +1226,13 @@ pub(crate) fn handle_connection(
     };
 
     let status_code;
+    let response_bytes: u64;
     let resp = match storage.get_entry_by_slug(lookup_slug) {
         Ok(Some(entry)) if entry.status == EntryStatus::Published => {
             status_code = 200;
             if is_md {
                 let md = render_entry_markdown(&entry);
+                response_bytes = md.len() as u64;
                 write_cached_text(&mut stream, "text/markdown; charset=utf-8", &md, &if_none_match, false)
             } else {
                 let theme = storage.get_theme().unwrap_or_default();
@@ -1136,21 +1254,55 @@ pub(crate) fn handle_connection(
                     &shell,
                     &eff_tpl,
                 );
+                response_bytes = html.len() as u64;
                 write_cached_text(&mut stream, "text/html; charset=utf-8", &html, &if_none_match, false)
             }
         }
         _ => {
             status_code = 404;
+            response_bytes = 13;
             write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Not Found", true, None)
         }
     };
 
-    record_bot_hit(&storage, &user_agent, &peer_ip, path, status_code);
+    record_bot_hit(
+        &storage,
+        &user_agent,
+        &peer_ip,
+        path,
+        status_code,
+        method,
+        response_bytes,
+        req_started.elapsed().as_millis() as u32,
+        cf_cache_status_header.as_deref().unwrap_or("ORIGIN"),
+    );
     resp
 }
 
-fn record_bot_hit(storage: &CmsStorage, user_agent: &str, peer_ip: &str, path: &str, status: u16) {
-    if let Some(ev) = build_crawl_event(peer_ip, user_agent, path, status, "live_middleware") {
+#[allow(clippy::too_many_arguments)]
+fn record_bot_hit(
+    storage: &CmsStorage,
+    user_agent: &str,
+    peer_ip: &str,
+    path: &str,
+    status: u16,
+    method: &str,
+    bytes_sent: u64,
+    ttfb_ms: u32,
+    cache_status: &str,
+) {
+    if let Some(ev) = build_crawl_event_rich(
+        peer_ip,
+        user_agent,
+        path,
+        status,
+        "live_middleware",
+        method,
+        bytes_sent,
+        ttfb_ms,
+        cache_status,
+        None,
+    ) {
         let _ = storage.record_crawl_event(&ev);
     }
 }
@@ -2556,7 +2708,7 @@ fn handle_api(
             write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "site_health": report }).to_string(), true, None)
         }
         ("GET", "/api/v1/seo/crawler-pulse") => {
-            let events = storage.list_crawl_events(5000).unwrap_or_default();
+            let events = storage.list_crawl_events(25_000).unwrap_or_default();
             let published_slugs: Vec<String> = storage
                 .list_entries()
                 .unwrap_or_default()
@@ -2564,8 +2716,56 @@ fn handle_api(
                 .filter(|e| e.status == EntryStatus::Published)
                 .map(|e| e.slug)
                 .collect();
-            let pulse = build_crawler_pulse(&events, &published_slugs);
+            let pulse = build_crawler_pulse_with_diagnostics(
+                &events,
+                &published_slugs,
+                current_crawler_diagnostics(cfg),
+            );
             write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "crawler_pulse": pulse }).to_string(), true, None)
+        }
+        ("POST", "/api/v1/seo/bot-ranges/refresh") => {
+            let result = sync_official_bot_ranges(&storage);
+            log_audit(
+                &storage,
+                identity,
+                "seo.bot_ranges_refresh",
+                "system",
+                &format!("ok={}, failed={}, cidrs={}", result.feeds_ok, result.feeds_failed, result.total_cidrs),
+            );
+            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "sync": result }).to_string(), true, None)
+        }
+        ("GET", "/api/v1/seo/setup-snippets") => {
+            let base = cfg.site_url.trim_end_matches('/');
+            let vps_snippet = format!(
+                "# Set on your VPS or Docker container to stream Nginx/Caddy/Apache logs automatically\nZEEML_CMS_ACCESS_LOG=/var/log/nginx/access.log\nZEEML_CMS_ACCESS_LOG_POLL_SECS=15\nZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1\nZEEML_CMS_BOT_IP_SYNC=1\n\n# Docker read-only log mount example:\ndocker run -d --name zeeml-cms \\\n  -p 127.0.0.1:5090:5090 \\\n  -v zeeml_cms_data:/data \\\n  -v /var/log/nginx/access.log:/logs/access.log:ro \\\n  -e ZEEML_CMS_ACCESS_LOG=/logs/access.log \\\n  -e ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \\\n  -e ZEEML_CMS_SITE_URL={base} \\\n  ghcr.io/zee-ml/zeeml-cms:v1.2.0"
+            );
+            let cf_worker = format!(
+                "// Cloudflare Worker (Free Plan) — forwards bot-only edge HIT & MISS logs\n// Set secrets: CMS_URL={base}  CMS_SEO_TOKEN=<seo:ingest token>\nconst BOT_RE = /(googlebot|google-inspectiontool|googleother|adsbot-google|bingbot|adidxbot|applebot|duckduckbot|yandexbot|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|perplexity-user|meta-externalagent|meta-externalfetcher)/i;\n\nexport default {{\n  async fetch(request, env, ctx) {{\n    const start = Date.now();\n    const res = await fetch(request);\n    const ua = request.headers.get('user-agent') || '';\n    if (BOT_RE.test(ua)) {{\n      const url = new URL(request.url);\n      const event = {{\n        ip: request.headers.get('cf-connecting-ip') || '',\n        user_agent: ua,\n        path: url.pathname,\n        method: request.method,\n        status: res.status,\n        bytes_sent: Number(res.headers.get('content-length') || 0),\n        ttfb_ms: Date.now() - start,\n        cache_status: res.headers.get('cf-cache-status') || 'DYNAMIC',\n        source: 'cloudflare_worker',\n        ts_epoch_sec: Math.floor(Date.now() / 1000)\n      }};\n      ctx.waitUntil(fetch(`${{env.CMS_URL}}/api/v1/seo/logs/ingest`, {{\n        method: 'POST',\n        headers: {{ 'Content-Type': 'application/json', 'Authorization': `Bearer ${{env.CMS_SEO_TOKEN}}` }},\n        body: JSON.stringify({{ events: [event] }})\n      }}).catch(() => {{}}));\n    }}\n    return res;\n  }}\n}};"
+            );
+            let nextjs_snippet = format!(
+                "// Next.js middleware.ts — async non-blocking bot hit reporting\nconst CMS_URL = '{base}';\nconst BOT_RE = /(googlebot|bingbot|applebot|gptbot|oai-searchbot|claudebot|perplexitybot)/i;\n\nexport function reportBotHit(req: Request, status: number, ttfbMs: number) {{\n  const ua = req.headers.get('user-agent') || '';\n  if (!BOT_RE.test(ua)) return;\n  const ip = (req.headers.get('cf-connecting-ip') || req.headers.get('x-forwarded-for') || '').split(',')[0].trim();\n  fetch(`${{CMS_URL}}/api/v1/seo/logs/ingest`, {{\n    method: 'POST',\n    headers: {{ 'Content-Type': 'application/json', Authorization: `Bearer ${{process.env.ZEEML_SEO_TOKEN}}` }},\n    body: JSON.stringify({{ events: [{{ ip, user_agent: ua, path: new URL(req.url).pathname, method: req.method, status, ttfb_ms: ttfbMs, source: 'sdk_middleware' }}] }})\n  }}).catch(() => {{}});\n}}"
+            );
+            let express_snippet = format!(
+                "// Express / Node middleware — reports verified crawler traffic to ZeeML CMS\nconst BOT_RE = /(googlebot|bingbot|applebot|gptbot|oai-searchbot|claudebot|perplexitybot)/i;\napp.use((req, res, next) => {{\n  const start = Date.now();\n  res.on('finish', () => {{\n    const ua = req.headers['user-agent'] || '';\n    if (!BOT_RE.test(ua)) return;\n    const ip = String(req.headers['cf-connecting-ip'] || req.headers['x-real-ip'] || req.socket.remoteAddress || '');\n    fetch('{base}/api/v1/seo/logs/ingest', {{\n      method: 'POST',\n      headers: {{ 'Content-Type': 'application/json', Authorization: `Bearer ${{process.env.ZEEML_SEO_TOKEN}}` }},\n      body: JSON.stringify({{ events: [{{ ip, user_agent: ua, path: req.path, method: req.method, status: res.statusCode, ttfb_ms: Date.now() - start, source: 'sdk_middleware' }}] }})\n    }}).catch(() => {{}});\n  }});\n  next();\n}});"
+            );
+            write_text(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                &json!({
+                    "status": "ok",
+                    "ingest_endpoint": format!("{base}/api/v1/seo/logs/ingest"),
+                    "snippets": {
+                        "vps_log_tailer": vps_snippet,
+                        "cloudflare_worker": cf_worker,
+                        "nextjs_middleware": nextjs_snippet,
+                        "express_middleware": express_snippet
+                    }
+                })
+                .to_string(),
+                true,
+                None,
+            )
         }
         ("POST", "/api/v1/seo/logs/ingest") => {
             let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -2574,12 +2774,22 @@ fn handle_api(
                 parsed.extend(parse_access_logs(raw_logs));
             }
             if let Some(arr) = v.get("events").and_then(|a| a.as_array()) {
-                for item in arr {
+                for item in arr.iter().take(5_000) {
                     let ip = item.get("ip").and_then(|s| s.as_str()).unwrap_or("");
                     let ua = item.get("user_agent").and_then(|s| s.as_str()).unwrap_or("");
                     let p = item.get("path").and_then(|s| s.as_str()).unwrap_or("/");
                     let st = item.get("status").and_then(|n| n.as_u64()).unwrap_or(200) as u16;
-                    if let Some(ev) = build_crawl_event(ip, ua, p, st, "sdk_middleware") {
+                    let method = item.get("method").and_then(|s| s.as_str()).unwrap_or("GET");
+                    let bytes_sent = item.get("bytes_sent").and_then(|n| n.as_u64()).unwrap_or(0);
+                    let ttfb_ms = item.get("ttfb_ms").and_then(|n| n.as_u64()).unwrap_or(0).min(u32::MAX as u64) as u32;
+                    let cache_status = item.get("cache_status").and_then(|s| s.as_str()).unwrap_or("");
+                    let ts_override = item.get("ts_epoch_sec").and_then(|n| n.as_u64());
+                    let raw_src = item.get("source").and_then(|s| s.as_str()).unwrap_or("sdk_middleware");
+                    let src = match raw_src {
+                        "cloudflare_worker" | "sdk_middleware" | "log_import" => raw_src,
+                        _ => "sdk_middleware",
+                    };
+                    if let Some(ev) = build_crawl_event_rich(ip, ua, p, st, src, method, bytes_sent, ttfb_ms, cache_status, ts_override) {
                         parsed.push(ev);
                     }
                 }
@@ -2915,6 +3125,9 @@ mod security_tests {
             mcp_enabled: true,
             update_manifest_url: "https://releases.zeeml.com/cms/releases.json".to_string(),
             update_pubkey_hex: None,
+            access_log_paths: Vec::new(),
+            access_log_poll_secs: 15,
+            bot_ip_sync_enabled: false,
         };
         (cfg, storage, dir)
     }
@@ -3018,28 +3231,70 @@ mod security_tests {
 
         // Default empty trusted_proxies: loopback proxy headers MUST be ignored
         assert_eq!(
-            resolve_client_ip(Some(lo), &[], Some("203.0.113.10"), Some("203.0.113.20")),
+            resolve_client_ip(Some(lo), &[], Some("203.0.113.10"), Some("203.0.113.20"), Some("203.0.113.30"), None),
             "127.0.0.1"
         );
 
-        // With explicit trusted proxy: X-Real-IP wins over spoofed XFF
+        // With explicit trusted proxy: CF-Connecting-IP wins over X-Real-IP and spoofed XFF
         let trusted = vec![lo, proxy2];
         assert_eq!(
-            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55"), Some("203.0.113.20")),
+            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55"), Some("203.0.113.20"), Some("66.249.66.1"), None),
+            "66.249.66.1"
+        );
+
+        // Without CF-Connecting-IP: X-Real-IP wins over spoofed XFF
+        assert_eq!(
+            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55"), Some("203.0.113.20"), None, None),
             "203.0.113.20"
         );
 
         // Rightmost untrusted hop in XFF defeats leftmost client spoofing
         assert_eq!(
-            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55, 10.0.0.2"), None),
+            resolve_client_ip(Some(lo), &trusted, Some("1.2.3.4, 203.0.113.55, 10.0.0.2"), None, None, None),
             "203.0.113.55"
         );
 
-        // External untrusted peer can never spoof XFF or X-Real-IP
+        // External untrusted peer can never spoof CF-Connecting-IP, XFF, or X-Real-IP
         assert_eq!(
-            resolve_client_ip(Some(ext), &trusted, Some("1.2.3.4"), Some("5.6.7.8")),
+            resolve_client_ip(Some(ext), &trusted, Some("1.2.3.4"), Some("5.6.7.8"), Some("66.249.66.1"), None),
             "198.51.100.42"
         );
+    }
+
+    #[test]
+    fn http_seo_ingest_token_is_strictly_scoped() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_view, raw_token) = storage
+            .create_api_token("CF Worker", "Edge bot log forwarder", "custom", vec!["seo:ingest".to_string()], None)
+            .expect("create seo:ingest token");
+
+        // Allowed: POST /api/v1/seo/logs/ingest
+        let body = r#"{"events":[{"ip":"66.249.66.1","user_agent":"Googlebot/2.1","path":"/","status":200,"source":"cloudflare_worker","cache_status":"HIT"}]}"#;
+        let ingest_req = format!(
+            "POST /api/v1/seo/logs/ingest HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {raw_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let ingest_resp = send_raw_http(&cfg, Arc::clone(&storage), &ingest_req);
+        assert!(ingest_resp.starts_with("HTTP/1.1 200 OK"), "ingest resp: {ingest_resp}");
+        assert!(ingest_resp.contains("\"ingested_crawler_events\":1"));
+
+        // Denied: POST /api/v1/entries
+        let entry_body = "{}";
+        let write_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {raw_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{entry_body}",
+            entry_body.len()
+        );
+        let write_resp = send_raw_http(&cfg, Arc::clone(&storage), &write_req);
+        assert!(write_resp.starts_with("HTTP/1.1 403 Forbidden"), "write resp: {write_resp}");
+
+        // Denied: GET /api/v1/users
+        let users_req = format!(
+            "GET /api/v1/users HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {raw_token}\r\n\r\n"
+        );
+        let users_resp = send_raw_http(&cfg, Arc::clone(&storage), &users_req);
+        assert!(users_resp.starts_with("HTTP/1.1 403 Forbidden"), "users resp: {users_resp}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

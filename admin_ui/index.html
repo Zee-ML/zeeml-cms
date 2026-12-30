@@ -611,32 +611,72 @@
         <div class="zcms-row-between">
           <div>
             <h2>Search &amp; AI Visitors</h2>
-            <p class="zcms-muted">See how often Google, Bing, and AI assistants visit your pages, catch fake bots, and find pages still waiting to be indexed.</p>
+            <p class="zcms-muted">Automated live crawler intelligence: verify Google, Bing, and AI bots against official IPv4/IPv6 ranges, track latency &amp; waste, and connect edge or VPS logs.</p>
           </div>
-          <button type="button" id="zcms-refresh-pulse" class="zcms-btn zcms-btn-primary">Refresh</button>
+          <div class="zcms-btn-group zcms-pulse-actions">
+            <button type="button" id="zcms-connect-live-seo" class="zcms-btn">Connect Live Server</button>
+            <button type="button" id="zcms-sync-bot-ips" class="zcms-btn">Sync Bot IPs</button>
+            <button type="button" id="zcms-refresh-pulse" class="zcms-btn zcms-btn-primary">Refresh</button>
+          </div>
         </div>
+        <div id="zcms-pulse-proxy-warn" class="zcms-pulse-banner" style="display:none"></div>
+        <div id="zcms-pulse-sources" class="zcms-source-strip"></div>
         <div id="zcms-pulse-kpis" class="zcms-kpi-grid"></div>
+        <div id="zcms-seo-wizard" class="zcms-card" style="display:none;margin-bottom:1rem">
+          <div class="zcms-row-between">
+            <div>
+              <h3>Connect Live Server (Zero Manual Uploads)</h3>
+              <p class="zcms-muted">Choose your stack below to automate crawler capture across edge caches, VPS logs, or headless frontends.</p>
+            </div>
+            <div class="zcms-btn-group">
+              <button type="button" id="zcms-gen-seo-token" class="zcms-btn zcms-btn-primary">Create SEO Ingest Token</button>
+              <button type="button" id="zcms-copy-seo-snippet" class="zcms-btn">Copy Snippet</button>
+              <button type="button" id="zcms-close-seo-wizard" class="zcms-btn">Close</button>
+            </div>
+          </div>
+          <div id="zcms-seo-token-banner" class="zcms-muted" style="margin:.45rem 0 .65rem;display:none"></div>
+          <div class="zcms-chip-row" id="zcms-seo-wizard-tabs" role="tablist" style="margin-bottom:.75rem">
+            <button type="button" class="zcms-chip is-selected" data-seo-tab="vps_log_tailer" role="tab">VPS / Docker Log Tailer</button>
+            <button type="button" class="zcms-chip" data-seo-tab="cloudflare_worker" role="tab">Cloudflare Worker (Free)</button>
+            <button type="button" class="zcms-chip" data-seo-tab="nextjs_middleware" role="tab">Next.js Middleware</button>
+            <button type="button" class="zcms-chip" data-seo-tab="express_middleware" role="tab">Express / Node SDK</button>
+          </div>
+          <pre id="zcms-seo-snippet-out" class="zcms-code-box"></pre>
+        </div>
+        <div class="zcms-card" style="margin-bottom:1rem">
+          <div class="zcms-row-between">
+            <h3>30-Day Daily Crawl Trend</h3>
+            <span class="zcms-muted zcms-pulse-legend">
+              <span><i class="zcms-dot zcms-dot-search"></i> Search Verified</span>
+              <span><i class="zcms-dot zcms-dot-ai"></i> AI Verified</span>
+              <span><i class="zcms-dot zcms-dot-spoof"></i> Spoofed</span>
+              <span><i class="zcms-dot zcms-dot-waste"></i> 4xx/5xx/3xx Waste</span>
+            </span>
+          </div>
+          <div id="zcms-pulse-trend" class="zcms-trend-wrap"></div>
+        </div>
         <div class="zcms-two-col">
           <div class="zcms-card">
-            <h3>Bot Activity (Verified vs. Fake)</h3>
+            <h3>Bot Activity (Search vs. AI · Verified vs. Fake)</h3>
             <table class="zcms-admin-table">
-              <thead><tr><th>Bot</th><th>Visits</th><th>Verified</th><th>Fake Bots</th><th>Broken Visits</th></tr></thead>
+              <thead><tr><th>Bot</th><th>Type</th><th>Visits</th><th>Verified</th><th>Fake</th><th>Waste</th></tr></thead>
               <tbody id="zcms-pulse-families"></tbody>
             </table>
-            <h3 style="margin-top:1rem">Published Pages Not Visited Yet</h3>
+            <h3 style="margin-top:1rem">Stale &amp; Unvisited Published Pages</h3>
             <div id="zcms-pulse-unvisited" class="zcms-audit-box"></div>
           </div>
           <div class="zcms-card">
-            <h3>Import Server Access Logs</h3>
-            <textarea id="zcms-log-input" rows="5" style="width:100%;margin-bottom:.5rem" aria-label="Server access logs to import" placeholder="Paste Nginx, Apache, or Cloudflare access log lines..."></textarea>
-            <div class="zcms-btn-group">
-              <button type="button" id="zcms-log-sample" class="zcms-btn">Load Sample</button>
-              <button type="button" id="zcms-log-ingest" class="zcms-btn zcms-btn-primary">Analyze Logs</button>
-            </div>
-            <h3 style="margin-top:1rem">Most Visited &amp; Error URLs</h3>
+            <h3>Crawl Budget Waste Breakdown</h3>
+            <div id="zcms-pulse-waste-breakdown" class="zcms-waste-grid"></div>
+            <h3 style="margin-top:1rem">Slowest Bot URLs &amp; Top Visited</h3>
             <div id="zcms-pulse-paths" class="zcms-audit-box"></div>
             <details style="margin-top:1rem">
-              <summary class="zcms-muted" style="cursor:pointer;font-weight:600">Automate Log Streaming (Server Command)</summary>
+              <summary class="zcms-muted" style="cursor:pointer;font-weight:600">Manual Log Paste (One-Off Historical Audit)</summary>
+              <textarea id="zcms-log-input" rows="4" style="width:100%;margin:.5rem 0" aria-label="Server access logs to import" placeholder="Paste Nginx, Apache, Caddy JSON, or Cloudflare access log lines..."></textarea>
+              <div class="zcms-btn-group">
+                <button type="button" id="zcms-log-sample" class="zcms-btn">Load Sample</button>
+                <button type="button" id="zcms-log-ingest" class="zcms-btn zcms-btn-primary">Analyze Logs</button>
+              </div>
               <pre id="zcms-log-snippet" class="zcms-code-box" style="margin-top:.5rem"></pre>
             </details>
           </div>
