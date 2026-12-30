@@ -19,7 +19,8 @@ use config::CmsConfig;
 use std::sync::Arc;
 use storage::CmsStorage;
 use zeeml_cms_core::{
-    analyze_site_health, audit_entry, render_document_html, validate_entry, RedirectInfo,
+    analyze_site_health_with_templates, audit_entry, render_document_html_with_template,
+    resolve_effective_template, validate_entry, RedirectInfo,
 };
 
 fn main() {
@@ -51,6 +52,11 @@ fn main() {
                 }
             };
             let theme = store.get_theme().unwrap_or_default();
+            let layout = store.get_site_layout().unwrap_or_default();
+            let integrations = store.get_integrations().unwrap_or_default();
+            let shell = store.get_custom_theme_shell().unwrap_or_default();
+            let schemas = store.list_schemas().unwrap_or_default();
+            let custom_page_tpls = store.list_page_templates().unwrap_or_default();
             let entries = store.list_entries().unwrap_or_default();
             let mut failed = 0usize;
             for entry in &entries {
@@ -59,7 +65,18 @@ fn main() {
                     failed += 1;
                     continue;
                 }
-                let html = render_document_html(&cfg.site_url, &cfg.site_name, entry, &theme);
+                let eff_tpl = resolve_effective_template(entry, &schemas, &custom_page_tpls);
+                let html = render_document_html_with_template(
+                    &cfg.site_url,
+                    &cfg.site_name,
+                    entry,
+                    &theme,
+                    &layout,
+                    &integrations,
+                    &entries,
+                    &shell,
+                    &eff_tpl,
+                );
                 let report = audit_entry(entry, &html);
                 println!(
                     "[OK] {} | SEO Score: {}/100 | Issues: {}",
@@ -78,7 +95,16 @@ fn main() {
                     status_code: r.status_code,
                 })
                 .collect();
-            let health = analyze_site_health(&cfg.site_url, &cfg.site_name, &entries, &redirects, &theme);
+            let health = analyze_site_health_with_templates(
+                &cfg.site_url,
+                &cfg.site_name,
+                &entries,
+                &redirects,
+                &theme,
+                &layout,
+                &schemas,
+                &custom_page_tpls,
+            );
             println!(
                 "[SITE HEALTH] Overall: {}/100 | Published: {} | Orphans: {} | Broken Links: {} | Redirect Chains: {}",
                 health.overall_score,

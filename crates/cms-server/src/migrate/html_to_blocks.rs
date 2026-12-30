@@ -90,14 +90,10 @@ fn strip_wp_shortcodes(input: &str, warnings: &mut Vec<String>) -> String {
 
     while i < input.len() {
         let rest = &input[i..];
-        let lower_prefix = if rest.len() >= 6 {
-            rest[..6].to_ascii_lowercase()
-        } else {
-            rest.to_ascii_lowercase()
-        };
-        if lower_prefix.starts_with("<pre") {
+        let rb = rest.as_bytes();
+        if rb.len() >= 4 && rb[..4].eq_ignore_ascii_case(b"<pre") {
             in_pre = true;
-        } else if lower_prefix.starts_with("</pre") {
+        } else if rb.len() >= 5 && rb[..5].eq_ignore_ascii_case(b"</pre") {
             in_pre = false;
         }
 
@@ -1201,5 +1197,16 @@ mod tests {
         } else {
             panic!("expected leading RichText with lists");
         }
+    }
+
+    #[test]
+    fn strip_wp_shortcodes_handles_multibyte_utf8_without_panicking() {
+        let html = "<p>Price ₹49,999 — fast 🚀 [gallery ids=\"1,2\"]</p><pre>₹ — [keep_in_pre]</pre><p>End ₹</p>";
+        let res = html_to_blocks(html, "UTF8");
+        let joined = serde_json::to_string(&res.blocks).unwrap();
+        assert!(joined.contains("₹49,999"), "got: {joined}");
+        assert!(joined.contains('—'), "got: {joined}");
+        assert!(!joined.contains("[gallery"), "shortcode should be stripped: {joined}");
+        assert!(joined.contains("[keep_in_pre]"), "pre shortcode should remain: {joined}");
     }
 }

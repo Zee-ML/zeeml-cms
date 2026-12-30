@@ -326,12 +326,10 @@ fn strip_doctype_declarations(raw: &str, warnings: &mut Vec<String>) -> String {
     let mut stripped = 0usize;
     while i < raw.len() {
         let rest = &raw[i..];
-        let upper_start = if rest.len() >= 10 {
-            rest[..10].to_ascii_uppercase()
-        } else {
-            rest.to_ascii_uppercase()
-        };
-        if upper_start.starts_with("<!DOCTYPE") || upper_start.starts_with("<!ENTITY") {
+        let rb = rest.as_bytes();
+        let is_decl = (rb.len() >= 9 && rb[..9].eq_ignore_ascii_case(b"<!DOCTYPE"))
+            || (rb.len() >= 8 && rb[..8].eq_ignore_ascii_case(b"<!ENTITY"));
+        if is_decl {
             stripped += 1;
             let mut bracket_depth = 0usize;
             let mut j = i;
@@ -663,5 +661,19 @@ mod tests {
     fn rejects_non_wxr_input() {
         assert!(parse_wordpress_wxr("<html><body>nope</body></html>", &MigrationOptions::default()).is_err());
         assert!(parse_wordpress_wxr("<rss><channel></channel></rss>", &MigrationOptions::default()).is_err());
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_around_declarations() {
+        let xml = r#"<rss><channel><item>
+          <title>Plan ₹49,999 — Starter</title>
+          <content:encoded><![CDATA[<p>₹49,999 — includes SEO</p>]]></content:encoded>
+          <wp:post_type>post</wp:post_type>
+          <wp:status>draft</wp:status>
+          <wp:post_name>plan-utf8</wp:post_name>
+        </item></channel></rss>"#;
+        let out = parse_wordpress_wxr(xml, &MigrationOptions::default()).unwrap();
+        assert_eq!(out.documents.len(), 1);
+        assert!(out.documents[0].entry.seo.title.contains("₹49,999"));
     }
 }

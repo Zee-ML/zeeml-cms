@@ -2,7 +2,18 @@
 
 All notable changes to ZeeML CMS are documented in this file.
 
-## [1.3.0] - Unreleased (Target: 2026-01-06)
+## [1.3.1] - 2026-12-30
+
+### Fixed
+- `render_llms_txt()` now emits `index.md` for trailing-slash slugs (`/blog/post/` -> `/blog/post/index.md`) instead of `/.md` when exporting with `--trailing-slash`.
+- `render_inline_markdown_with_site()` skips `target="_blank" rel="noopener noreferrer"` on same-origin absolute links matching `site_url` while keeping external links opening in a new tab.
+- Markdown migration (`md_to_blocks.rs`) now decodes HTML entities (such as `&amp;`) in headings and prose outside inline backtick spans and fenced code blocks to prevent double-escaping (`&amp;amp;`).
+- Static export `.htaccess` includes `RewriteRule ^llms-txt$ /llms.txt [R=301,L]` by default unless overridden by a user redirect rule.
+- Updated `scripts/build_signed_manifest.mjs` release manifest highlights to match `v1.3.x`.
+- Fixed UTF-8 byte-boundary slicing panics in `html_to_blocks::strip_wp_shortcodes()` and `wxr::strip_doctype_declarations()` when multi-byte UTF-8 characters (such as `₹` or `—`) cross prefix boundaries.
+- Fixed `zeeml-cms check` CLI to load persisted `SiteLayout`, `ThemeTokens`, `CustomThemeShell`, `SiteIntegrations`, schemas, and `PageTemplate`s from `redb` so nav/footer-linked pages match `/api/v1/seo/site-health` with zero false orphan reports.
+
+## [1.3.0] - 2026-12-30
 
 ### Added
 - **Zero-SEO-Loss 5-Source Migration Engine:** Import from WordPress WXR XML or live WP REST API, Ghost JSON, Markdown/MDX folders (Hugo, Jekyll, Astro), CSV/JSON (Webflow, Strapi), and `sitemap.xml` crawlers via CLI (`zeeml-cms migrate`), Admin UI (**Migrate Site**), or MCP (`preview_migration`, `commit_migration`). Includes dry-run previews, automatic `301` redirect preservation, SSRF-safe media localization, atomic pre-migration snapshots, and 1-click rollback.

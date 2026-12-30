@@ -70,7 +70,8 @@ pub fn markdown_to_blocks(raw_md: &str, _default_title: &str) -> BlockConversion
         }
 
         // 2. ATX headings (# .. ######)
-        if let Some((lvl, text)) = parse_atx_heading(trimmed) {
+        if let Some((lvl, raw_text)) = parse_atx_heading(trimmed) {
+            let text = decode_md_entities_outside_code(&raw_text);
             if lvl == 1 {
                 if !seen_h1 {
                     seen_h1 = true;
@@ -359,6 +360,32 @@ fn is_list_line(trimmed: &str) -> bool {
     false
 }
 
+/// Decodes HTML entities (e.g. `&amp;`) in plain Markdown text while preserving inline backtick code spans verbatim.
+fn decode_md_entities_outside_code(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(bt_start) = rest.find('`') {
+        out.push_str(&crate::migrate::decode_html_entities(&rest[..bt_start]));
+        let after = &rest[bt_start..];
+        let ticks = after.bytes().take_while(|&b| b == b'`').count();
+        let delim = &after[..ticks];
+        let body = &after[ticks..];
+        if let Some(bt_end) = body.find(delim) {
+            let span_end = ticks + bt_end + ticks;
+            out.push_str(&after[..span_end]);
+            rest = &after[span_end..];
+        } else {
+            out.push_str(after);
+            return out;
+        }
+    }
+    out.push_str(&crate::migrate::decode_html_entities(rest));
+    out
+}
+
 /// Neutralizes unsafe inline Markdown link and image URLs (`javascript:`, `vbscript:`, `data:text/html`).
 fn sanitize_md_links(input: &str, warnings: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(input.len());
@@ -395,7 +422,7 @@ fn sanitize_md_links(input: &str, warnings: &mut Vec<String>) -> String {
         out.push(chars[i]);
         i += 1;
     }
-    out
+    decode_md_entities_outside_code(&out)
 }
 
 #[cfg(test)]
@@ -497,5 +524,23 @@ Check [evil](javascript:alert(1)) and ![BadData](data:text/html,hi) and [ok](htt
         let res = markdown_to_blocks(md, "Tilde");
         assert!(res.blocks.iter().any(|b| matches!(b, Block::CodeBlock { language, code, .. } if language == "bash" && code == "echo hello")));
         assert!(res.blocks.iter().any(|b| matches!(b, Block::Callout { tone, title, body } if tone == "info" && title == "Quote" && body == "A regular quote.")));
+    }
+
+    #[test]
+    fn decodes_html_entities_outside_inline_and_fenced_code() {
+        let md = r#"# Google Ads &amp; Commerce
+
+Run Google Ads &amp; Commerce alongside `a &amp; b` safely.
+
+```html
+<span>x &amp; y</span>
+```
+"#;
+        let res = markdown_to_blocks(md, "Fallback");
+        assert_eq!(res.extracted_h1.as_deref(), Some("Google Ads & Commerce"));
+        let joined = serde_json::to_string(&res.blocks).unwrap();
+        assert!(joined.contains("Google Ads & Commerce"), "got: {joined}");
+        assert!(joined.contains("`a &amp; b`"), "inline code must stay intact: {joined}");
+        assert!(joined.contains("x &amp; y"), "fenced code must stay intact: {joined}");
     }
 }

@@ -90,8 +90,47 @@ fn sanitize_css_urls(line: &str) -> String {
     out
 }
 
+fn extract_origin(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    let scheme_end = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return None;
+    };
+    let rest = &lower[scheme_end..];
+    let authority_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}{}", &lower[..scheme_end], authority))
+}
+
+fn is_same_origin_url(url: &str, site_url: Option<&str>) -> bool {
+    let Some(site) = site_url else {
+        return false;
+    };
+    let Some(site_origin) = extract_origin(site) else {
+        return false;
+    };
+    let Some(link_origin) = extract_origin(url) else {
+        return false;
+    };
+    site_origin == link_origin
+}
+
 /// Safe zero-dependency inline Markdown renderer: `**bold**`, `*italic*`, `` `code` ``, `[label](safe_url)`.
 pub fn render_inline_markdown(raw: &str) -> String {
+    render_inline_markdown_with_site(raw, None)
+}
+
+/// Same as `render_inline_markdown`, omitting `target="_blank"` on same-origin absolute links.
+pub fn render_inline_markdown_with_site(raw: &str, site_url: Option<&str>) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len() + 32);
     let mut i = 0;
@@ -106,14 +145,19 @@ pub fn render_inline_markdown(raw: &str) -> String {
                         let label: String = chars[i + 1..close_idx].iter().collect();
                         let url: String = chars[close_idx + 2..par_idx].iter().collect();
                         if is_safe_url(&url) {
-                            let ext_attrs = if url.starts_with("http://") || url.starts_with("https://") {
+                            let url_trim = url.trim();
+                            let url_lower = url_trim.to_ascii_lowercase();
+                            let is_external = (url_lower.starts_with("http://")
+                                || url_lower.starts_with("https://"))
+                                && !is_same_origin_url(url_trim, site_url);
+                            let ext_attrs = if is_external {
                                 " target=\"_blank\" rel=\"noopener noreferrer\""
                             } else {
                                 ""
                             };
                             out.push_str(&format!(
                                 "<a href=\"{}\"{}>{}</a>",
-                                escape_html(url.trim()),
+                                escape_html(url_trim),
                                 ext_attrs,
                                 escape_html(&label)
                             ));
@@ -172,7 +216,7 @@ pub fn render_inline_markdown(raw: &str) -> String {
     out
 }
 
-fn render_rich_paragraph(p: &str) -> String {
+fn render_rich_paragraph_with_site(p: &str, site_url: Option<&str>) -> String {
     let lines: Vec<&str> = p.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() {
         return String::new();
@@ -180,19 +224,19 @@ fn render_rich_paragraph(p: &str) -> String {
     if lines.iter().all(|l| l.starts_with("- ") || l.starts_with("* ")) {
         let items: String = lines
             .iter()
-            .map(|l| format!("<li>{}</li>", render_inline_markdown(&l[2..])))
+            .map(|l| format!("<li>{}</li>", render_inline_markdown_with_site(&l[2..], site_url)))
             .collect();
         return format!("<ul>{items}</ul>");
     }
     if lines.iter().all(|l| l.starts_with("> ")) {
         let quote: String = lines
             .iter()
-            .map(|l| render_inline_markdown(&l[2..]))
+            .map(|l| render_inline_markdown_with_site(&l[2..], site_url))
             .collect::<Vec<_>>()
             .join("<br>");
         return format!("<blockquote class=\"zcms-quote\">{quote}</blockquote>");
     }
-    format!("<p>{}</p>", render_inline_markdown(p))
+    format!("<p>{}</p>", render_inline_markdown_with_site(p, site_url))
 }
 
 fn slugify_heading_id(raw: &str, seen: &mut HashMap<String, usize>) -> String {
@@ -393,6 +437,16 @@ pub fn render_blocks_html_for_entry(
     current_slug: &str,
     submitted_form: Option<&str>,
 ) -> String {
+    render_blocks_html_for_entry_with_site(blocks, all_entries, current_slug, submitted_form, None)
+}
+
+pub fn render_blocks_html_for_entry_with_site(
+    blocks: &[Block],
+    all_entries: &[ContentEntry],
+    current_slug: &str,
+    submitted_form: Option<&str>,
+    site_url: Option<&str>,
+) -> String {
     let mut html = String::new();
     let mut seen_ids = HashMap::new();
     for block in blocks {
@@ -418,7 +472,7 @@ pub fn render_blocks_html_for_entry(
                 };
                 html.push_str(&format!("<header class=\"zcms-hero{align_cls}{split_cls}\"><div class=\"zcms-hero-copy\">"));
                 html.push_str(&format!("<h1>{}</h1>", escape_html(heading)));
-                html.push_str(&format!("<p class=\"zcms-lead\">{}</p>", render_inline_markdown(subheading)));
+                html.push_str(&format!("<p class=\"zcms-lead\">{}</p>", render_inline_markdown_with_site(subheading, site_url)));
                 if let (Some(label), Some(href)) = (cta_label, cta_href) {
                     if !label.trim().is_empty() && is_safe_url(href) {
                         html.push_str(&format!(
@@ -459,7 +513,7 @@ pub fn render_blocks_html_for_entry(
                     }
                 }
                 for p in paragraphs {
-                    html.push_str(&render_rich_paragraph(p));
+                    html.push_str(&render_rich_paragraph_with_site(p, site_url));
                 }
                 html.push_str("</section>");
             }
@@ -472,7 +526,7 @@ pub fn render_blocks_html_for_entry(
                     html.push_str(&format!(
                         "<article class=\"zcms-card\"><h3>{}</h3><p>{}</p></article>",
                         escape_html(&item.title),
-                        render_inline_markdown(&item.description)
+                        render_inline_markdown_with_site(&item.description, site_url)
                     ));
                 }
                 html.push_str("</div></section>");
@@ -485,7 +539,7 @@ pub fn render_blocks_html_for_entry(
                     html.push_str(&format!(
                         "<details class=\"zcms-faq\"><summary>{}</summary><p>{}</p></details>",
                         escape_html(&item.question),
-                        render_inline_markdown(&item.answer)
+                        render_inline_markdown_with_site(&item.answer, site_url)
                     ));
                 }
                 html.push_str("</section>");
@@ -505,7 +559,7 @@ pub fn render_blocks_html_for_entry(
                 for row in rows {
                     html.push_str("<tr>");
                     for cell in row {
-                        html.push_str(&format!("<td>{}</td>", render_inline_markdown(cell)));
+                        html.push_str(&format!("<td>{}</td>", render_inline_markdown_with_site(cell, site_url)));
                     }
                     html.push_str("</tr>");
                 }
@@ -529,7 +583,7 @@ pub fn render_blocks_html_for_entry(
                         escape_html(&tier.period)
                     ));
                     for feat in &tier.features {
-                        html.push_str(&format!("<li>✓ {}</li>", render_inline_markdown(feat)));
+                        html.push_str(&format!("<li>✓ {}</li>", render_inline_markdown_with_site(feat, site_url)));
                     }
                     html.push_str("</ul>");
                     if let (Some(label), Some(href)) = (&tier.cta_label, &tier.cta_href) {
@@ -568,7 +622,7 @@ pub fn render_blocks_html_for_entry(
                 html.push_str(&format!(
                     "<aside class=\"zcms-callout zcms-callout-{safe_tone}\"><strong>{}</strong><p>{}</p></aside>",
                     escape_html(title),
-                    render_inline_markdown(body)
+                    render_inline_markdown_with_site(body, site_url)
                 ));
             }
             Block::PostList { heading, collection, max_items } => {
@@ -619,7 +673,7 @@ pub fn render_blocks_html_for_entry(
                 html.push_str(&format!(
                     "<section class=\"zcms-cta\"><h2>{}</h2><p>{}</p><a class=\"zcms-btn\" href=\"{}\">{}</a></section>",
                     escape_html(heading),
-                    render_inline_markdown(body),
+                    render_inline_markdown_with_site(body, site_url),
                     escape_html(button_href),
                     escape_html(button_label)
                 ));
@@ -704,7 +758,7 @@ pub fn render_blocks_html_for_entry(
                         "<section class=\"zcms-section\"><div class=\"zcms-card zcms-file-card\"><div><span class=\"zcms-pill\">{}</span>{size_html}<h3>{}</h3><p>{}</p></div><a class=\"zcms-btn\" href=\"{}\" download>Download</a></div></section>",
                         escape_html(badge),
                         escape_html(title),
-                        render_inline_markdown(description),
+                        render_inline_markdown_with_site(description, site_url),
                         escape_html(file_url)
                     ));
                 }
@@ -741,7 +795,7 @@ pub fn render_blocks_html_for_entry(
                 let desc_html = if description.trim().is_empty() {
                     String::new()
                 } else {
-                    format!("<p>{}</p>", render_inline_markdown(description))
+                    format!("<p>{}</p>", render_inline_markdown_with_site(description, site_url))
                 };
                 let banner_html = if submitted_form == Some(raw_name) {
                     let msg = if success_message.trim().is_empty() {
@@ -1241,8 +1295,13 @@ pub fn render_document_html_with_template_and_state(
     let theme_css = compile_theme_css(&eff_theme);
 
     let has_hero = entry.blocks.iter().any(|b| matches!(b, Block::Hero { .. }));
-    let raw_blocks_html =
-        render_blocks_html_for_entry(&entry.blocks, all_entries, &entry.slug, submitted_form);
+    let raw_blocks_html = render_blocks_html_for_entry_with_site(
+        &entry.blocks,
+        all_entries,
+        &entry.slug,
+        submitted_form,
+        Some(site_url),
+    );
 
     let pub_date = entry.published_at.split('T').next().unwrap_or(&entry.published_at);
     let word_count = count_entry_words(entry);
@@ -1658,8 +1717,8 @@ pub fn render_llms_txt(site_url: &str, site_name: &str, entries: &[ContentEntry]
         .iter()
         .filter(|e| e.status == EntryStatus::Published && !is_noindex(e))
     {
-        let md_path = if e.slug == "/" {
-            "/index.md".to_string()
+        let md_path = if e.slug.ends_with('/') {
+            format!("{}index.md", e.slug)
         } else {
             format!("{}.md", e.slug)
         };
@@ -1926,5 +1985,58 @@ mod hardening_tests {
             *action_url = Some("javascript:alert(1)".to_string());
         }
         assert!(crate::blocks::validate_entry(&bad_form).is_err());
+    }
+
+    #[test]
+    fn llms_txt_trailing_slash_and_same_origin_inline_links() {
+        let mk = |slug: &str| ContentEntry {
+            id: slug.to_string(),
+            collection: "pages".to_string(),
+            slug: slug.to_string(),
+            status: EntryStatus::Published,
+            seo: SeoMeta {
+                title: format!("Page {slug}"),
+                description: "Testing trailing slash markdown twin links in llms.txt output.".to_string(),
+                canonical_path: slug.to_string(),
+                robots: None,
+                og_image: None,
+                og_image_alt: None,
+                extra_json_ld: None,
+            },
+            author: None,
+            tags: Vec::new(),
+            excerpt: None,
+            locale: "en".to_string(),
+            translation_group: None,
+            publish_at: None,
+            unpublish_at: None,
+            review_stage: None,
+            review_note: None,
+            custom_fields: std::collections::BTreeMap::new(),
+            template_id: None,
+            layout_overrides: None,
+            blocks: vec![],
+            published_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        let llms = render_llms_txt(
+            "https://example.org",
+            "Demo",
+            &[mk("/"), mk("/blog/post/"), mk("/docs/guide")],
+        );
+        assert!(llms.contains("https://example.org/index.md"), "got: {llms}");
+        assert!(llms.contains("https://example.org/blog/post/index.md"), "got: {llms}");
+        assert!(!llms.contains("/.md"), "must never emit /.md: {llms}");
+        assert!(llms.contains("https://example.org/docs/guide.md"), "got: {llms}");
+
+        let same = render_inline_markdown_with_site(
+            "[About](https://example.org/about/) and [Ext](https://other.example/x)",
+            Some("https://example.org"),
+        );
+        assert!(same.contains(r#"<a href="https://example.org/about/">About</a>"#), "got: {same}");
+        assert!(
+            same.contains(r#"<a href="https://other.example/x" target="_blank" rel="noopener noreferrer">Ext</a>"#),
+            "got: {same}"
+        );
     }
 }
