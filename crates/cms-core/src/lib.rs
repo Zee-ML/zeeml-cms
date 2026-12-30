@@ -25,10 +25,11 @@ pub use page_templates::{
 };
 pub use render::{
     build_json_ld, build_json_ld_with_template, escape_html, extract_toc_items,
-    render_blocks_html, render_blocks_html_with_entries, render_document_html,
-    render_document_html_full, render_document_html_with_context,
-    render_document_html_with_shell, render_document_html_with_template, render_entry_markdown,
-    render_inline_markdown, render_llms_txt, render_rss_xml, render_sitemap_xml,
+    render_blocks_html, render_blocks_html_for_entry, render_blocks_html_with_entries,
+    render_document_html, render_document_html_full, render_document_html_with_context,
+    render_document_html_with_shell, render_document_html_with_template,
+    render_document_html_with_template_and_state, render_entry_markdown, render_inline_markdown,
+    render_llms_full_txt, render_llms_txt, render_rss_xml, render_sitemap_xml,
     sanitize_custom_shell_html, validate_custom_shell_html,
 };
 pub use schemas::{
@@ -45,39 +46,6 @@ pub use templates::{find_starter_template, list_starter_templates, StarterTempla
 pub use theme::{compile_theme_css, render_font_pairing_head, CustomThemeShell, ThemeTokens};
 
 /// Pure-Rust JSON entrypoint suitable for both native tests and wasm32 hosts.
-pub fn render_and_audit_json(entry_json: &str, site_url: &str, site_name: &str) -> String {
-    render_and_audit_with_theme_json(entry_json, None, site_url, site_name)
-}
-
-pub fn render_and_audit_with_theme_json(
-    entry_json: &str,
-    theme_json: Option<&str>,
-    site_url: &str,
-    site_name: &str,
-) -> String {
-    render_and_audit_with_context_json(entry_json, theme_json, None, None, site_url, site_name)
-}
-
-pub fn render_and_audit_with_context_json(
-    entry_json: &str,
-    theme_json: Option<&str>,
-    layout_json: Option<&str>,
-    all_entries_json: Option<&str>,
-    site_url: &str,
-    site_name: &str,
-) -> String {
-    render_and_audit_full_json(
-        entry_json,
-        theme_json,
-        layout_json,
-        all_entries_json,
-        None,
-        None,
-        site_url,
-        site_name,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_and_audit_full_json(
     entry_json: &str,
@@ -243,6 +211,7 @@ mod tests {
                 robots: None,
                 og_image: None,
                 og_image_alt: None,
+                extra_json_ld: None,
             },
             author: None,
             tags: vec![],

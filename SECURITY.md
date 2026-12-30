@@ -4,10 +4,11 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `1.2.x` | Yes |
+| `1.3.x` | Yes |
+| `1.2.x` | Security fixes only |
 | `1.1.x` | Security fixes only |
-| `1.0.x` | Security fixes only |
-| `0.1.x` | No (upgrade to `1.2.x`) |
+| `1.0.x` | No (upgrade to `1.3.x`) |
+| `0.1.x` | No (upgrade to `1.3.x`) |
 
 ## Reporting a Vulnerability
 
@@ -55,3 +56,9 @@ ZeeML CMS is designed to bind to `127.0.0.1:5090` behind a TLS-terminating rever
 - **Resource bounds:** Strict header line limits (`414`/`431`), pre-auth body size caps (`413`), concurrency cap (`503`), socket timeouts, and O(1) RAM HTTP `206`/`416` media streaming.
 - **Sidecar & template isolation (`1.0.0`):** Optional AI/TTS URLs (`ZEEML_AI_URL`, `ZEEML_TTS_URL`) and Bearer keys are strictly env-only (never editable in the Admin UI), bounded by response size caps (`2 MB` AI JSON, `24 MB` TTS JSON), and gated by a concurrency semaphore (`ZEEML_AI_MAX_CONCURRENT`, returning `429 Retry-After: 3` so SSR traffic never stalls). Custom `PageTemplate` CSS and wrapper HTML pass the same strict allowlist sanitizers and reject built-in ID overwrites/deletions.
 - **MCP & Live SEO isolation (`1.1.0` / `1.2.0`):** The built-in `/mcp` endpoint enforces scoped API tokens, rejects transfer tokens, and never exposes `admin:full` actions (user management, API token minting, binary upgrades, or backup downloads). Custom tokens scoped strictly to `seo:ingest` may only call `POST /api/v1/seo/logs/ingest` (`403 Forbidden` on entries, media, users, and system settings). Daily official bot IP range sync fetches strictly from a compiled-in HTTPS allowlist of official crawler feeds with SSRF checks and falls back cleanly to built-in CIDRs when offline (`ZEEML_CMS_BOT_IP_SYNC=0`).
+- **Hardening, Migration & Static Export Guards (`1.3.0`):**
+  - Invalid or revoked `Authorization` headers fail closed with `401 Unauthorized` on non-public-auth `/api/v1/*` routes instead of falling back to anonymous access.
+  - Strict HTTP request framing rejects duplicate/conflicting `Content-Length` and `Content-Length` + `Transfer-Encoding` (`400 Bad Request`) and unsupported `Transfer-Encoding` (`501 Not Implemented`), enforces short header-read timeouts, and emits `X-Frame-Options: DENY`, Content-Security-Policy on `/admin` and JSON APIs, `CSP: sandbox` plus `Content-Disposition: attachment` on non-media `/media/*` assets, and `Referrer-Policy: strict-origin-when-cross-origin`.
+  - Public form submissions (`POST /api/v1/forms/submit`) enforce per-IP rate limiting (`10 req/60s`, returning `429 Too Many Requests`), `_hp` honeypot filtering, and local-only `source_slug` open-redirect sanitization for `application/x-www-form-urlencoded` `303 See Other` redirects.
+  - Role changes, user deletions, and password changes immediately revoke affected sessions, paired with an hourly expired-session sweep.
+  - Migration imports enforce SSRF checks, bounded media downloads (`250` images, `90s` total budget), and a `2 MB` HTML cap. The static exporter (`zeeml-cms export`) refuses filesystem root targets, path traversal segments, and directories overlapping `ZEEML_CMS_DATA_DIR`.

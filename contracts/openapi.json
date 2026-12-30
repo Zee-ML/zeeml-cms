@@ -2,83 +2,151 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ZeeML CMS Dual-Mode API",
-    "version": "1.0.0",
-    "description": "Canonical v1.0.0 Dual-Mode REST + Headless + SSR + Per-Page Layouts + Optional AI/TTS + Media + Redirects + Templates contract."
+    "version": "1.3.0",
+    "description": "Canonical v1.3.0 Dual-Mode REST + Headless + SSR + Per-Page Layouts + Live SEO Crawler Pulse + Zero-SEO-Loss CMS Migration Engine + MCP + Optional AI/TTS contract."
   },
   "paths": {
     "/api/v1/health": { "get": { "summary": "Server health, counts, auth & sidecar status" } },
+    "/api/v1/auth/status": { "get": { "summary": "Current session & admin bootstrap status" } },
+    "/api/v1/auth/setup": { "post": { "summary": "Create initial Super Admin account (first run only)" } },
+    "/api/v1/auth/login": { "post": { "summary": "Sign in (dual-bucket rate limited, Argon2id verified)" } },
+    "/api/v1/auth/logout": { "post": { "summary": "Invalidate active session cookie" } },
+    "/api/v1/auth/me/password": { "post": { "summary": "Change authenticated user password" } },
+    "/api/v1/users": {
+      "get": { "summary": "List admin users (super_admin)" },
+      "post": { "summary": "Create admin user (super_admin)" },
+      "delete": { "summary": "Delete admin user (super_admin)" }
+    },
+    "/api/v1/users/role": { "post": { "summary": "Update user RBAC role (super_admin)" } },
+    "/api/v1/tokens": {
+      "get": { "summary": "List scoped API tokens (super_admin)" },
+      "post": { "summary": "Mint scoped API token (full_access, read_only, custom)" },
+      "delete": { "summary": "Revoke API token (super_admin)" }
+    },
+    "/api/v1/transfer-tokens": {
+      "get": { "summary": "List environment sync transfer tokens (super_admin)" },
+      "post": { "summary": "Create transfer token (pull, push, full)" },
+      "delete": { "summary": "Revoke transfer token (super_admin)" }
+    },
+    "/api/v1/transfer/pull": { "get": { "summary": "Pull portable content/schema/redirect bundle" } },
+    "/api/v1/transfer/push": { "post": { "summary": "Push portable content/schema/redirect bundle" } },
+    "/api/v1/audit-logs": { "get": { "summary": "List immutable admin & MCP audit logs (super_admin)" } },
+    "/api/v1/settings/branding": {
+      "get": { "summary": "Get white-label Studio branding" },
+      "post": { "summary": "Update white-label Studio branding (super_admin)" }
+    },
+    "/api/v1/settings/public-permissions": {
+      "get": { "summary": "Get Public API anonymous permissions policy (super_admin)" },
+      "post": { "summary": "Update Public API anonymous permissions policy (super_admin; accepts theme_read alias for theme_layout_read)" }
+    },
+    "/api/v1/settings/smtp": {
+      "get": { "summary": "Get SMTP configuration (password redacted, super_admin)" },
+      "post": { "summary": "Save SMTP configuration (super_admin)" }
+    },
+    "/api/v1/settings/smtp/test": { "post": { "summary": "Send test email via configured SMTP (super_admin)" } },
     "/api/v1/entries": {
-      "get": { "summary": "List entries or fetch single entry + HTML/Markdown/SEO audit (?slug=/...)" },
-      "post": { "summary": "Validate, save entry (with optional template_id & layout_overrides), create revision, return SEO audit" },
+      "get": { "summary": "List entries or fetch single entry + HTML/Markdown/SEO audit (anonymous callers see Published entries only when auth is enforced)" },
+      "post": { "summary": "Validate, auto-fill server-managed id/timestamps/canonical_path, save entry, create revision, return SEO audit" },
       "delete": { "summary": "Delete non-root entry (?slug=/...)" }
     },
+    "/api/v1/entries/bulk": { "post": { "summary": "Bulk publish/draft/archive/delete entries" } },
     "/api/v1/entries/rename": { "post": { "summary": "Safely move an entry slug and optionally auto-create a 301 redirect" } },
     "/api/v1/entries/workflow": { "post": { "summary": "Move an entry through draft, in_review, approved, or published workflow stages" } },
-    "/api/v1/system/backup": { "get": { "summary": "Export full portable JSON backup of entries, theme, layout, redirects, integrations, webhooks, schemas, custom templates, and page templates" } },
-    "/api/v1/revisions": { "get": { "summary": "List entry revisions (?slug=/...)" } },
+    "/api/v1/revisions": { "get": { "summary": "List entry revisions (auth required, ?slug=/...)" } },
     "/api/v1/revisions/restore": { "post": { "summary": "Restore a previous revision by rev_id" } },
     "/api/v1/redirects": {
       "get": { "summary": "List 301/302/410 redirect rules" },
       "post": { "summary": "Create or update a redirect rule" },
-      "delete": { "summary": "Delete a redirect rule (?from=/...)" }
+      "delete": { "summary": "Delete a redirect rule (?from=/... or ?from_path=/...)" }
     },
+    "/api/v1/migrate/preview": { "post": { "summary": "Dry-run migration preview for WordPress XML/REST API, Ghost JSON, Markdown/SSG, CSV/JSON, and sitemap.xml (zero writes, settings:write)" } },
+    "/api/v1/migrate/commit": { "post": { "summary": "Commit migration with automatic pre-migration snapshot, optional SSRF-safe media download, and 301 redirects (32 MB body cap, settings:write)" } },
+    "/api/v1/migrate/rollback": { "post": { "summary": "Rollback migration by snapshot_id, removing newly added entries/redirects and restoring prior state (settings:write)" } },
     "/api/v1/theme": {
       "get": { "summary": "Get active ThemeTokens" },
       "post": { "summary": "Save ThemeTokens" }
     },
+    "/api/v1/theme/shell": {
+      "get": { "summary": "Get custom header/footer theme shell (auth required)" },
+      "post": { "summary": "Save sanitized custom theme shell" }
+    },
     "/api/v1/layout": {
-      "get": { "summary": "Get global SiteLayout (brand, logo, favicon, header nav, footer links, custom CSS)" },
-      "post": { "summary": "Validate and save global SiteLayout" }
+      "get": { "summary": "Get global SiteLayout" },
+      "post": { "summary": "Validate and save global SiteLayout (up to 64 KB sanitized custom_css and 16 KB custom_robots_txt)" }
     },
     "/api/v1/templates": { "get": { "summary": "List built-in starter templates and saved custom site templates" } },
     "/api/v1/templates/custom": {
       "post": { "summary": "Validate and save/import a reusable Custom Site Template (.json)" },
       "delete": { "summary": "Delete a custom site template (?id=...)" }
     },
-    "/api/v1/templates/apply": { "post": { "summary": "Apply built-in or custom site template theme + starter blocks to / or target_slug" } },
+    "/api/v1/templates/apply": { "post": { "summary": "Apply built-in or custom site template theme + starter blocks" } },
     "/api/v1/page-templates": {
       "get": { "summary": "List the 6 built-in layout archetypes and custom reusable PageTemplate definitions" },
-      "post": { "summary": "Validate and save a custom PageTemplate (blocks built-in ID overwrites and unsafe HTML/CSS)" },
-      "delete": { "summary": "Delete a custom PageTemplate (?id=..., blocks built-in IDs)" }
+      "post": { "summary": "Validate and save a custom PageTemplate" },
+      "delete": { "summary": "Delete a custom PageTemplate (?id=...)" }
     },
-    "/api/v1/ai/status": { "get": { "summary": "Authenticated fail-open capability probe for configured Writing & Audio Assistant sidecars (never exposes internal URLs or keys)" } },
-    "/api/v1/ai/grammar": { "post": { "summary": "Check grammar and punctuation for a text block and return structured word-level diff tokens" } },
-    "/api/v1/ai/rewrite": { "post": { "summary": "Rewrite text in clear, concise, natural, or formal mode with plausibility guard and diff tokens" } },
-    "/api/v1/ai/detect": { "post": { "summary": "Run originality check on text or blocks and return plain-English verdict, percentages, and flagged sentences" } },
-    "/api/v1/ai/tts": { "post": { "summary": "Extract clean spoken prose from blocks, synthesize chunked WAV narration, save under /audio in Media Library, and return media URL + duration_sec" } },
     "/api/v1/schemas": {
-      "get": { "summary": "List custom content type schemas (including optional default_template_id)" },
+      "get": { "summary": "List custom content type schemas" },
       "post": { "summary": "Validate and save a custom content type schema" },
       "delete": { "summary": "Delete a custom content type schema (?id=...)" }
+    },
+    "/api/v1/components": {
+      "get": { "summary": "List reusable component schemas" },
+      "post": { "summary": "Validate and save reusable component schema" },
+      "delete": { "summary": "Delete reusable component schema (?id=...)" }
     },
     "/api/v1/media": {
       "get": { "summary": "List uploaded media assets" },
       "post": { "summary": "Upload base64 image, video, audio, or PDF with magic-byte validation" },
       "delete": { "summary": "Delete media asset (?id=...)" }
     },
-    "/api/v1/preview": { "post": { "summary": "Server fallback for live HTML + Markdown + SEO Audit preview (template-aware)" } },
-    "/api/v1/seo/site-health": { "get": { "summary": "Site-wide SEO health, orphan pages, broken internal links, redirect chains, duplicate meta, and structural monotony advisories" } },
-    "/api/v1/seo/crawler-pulse": { "get": { "summary": "Verified vs. spoofed Search & AI crawler pulse, crawl budget waste & never-visited pages" } },
-    "/api/v1/seo/logs/ingest": { "post": { "summary": "Ingest Nginx/Cloudflare access logs or SDK telemetry batches (ZDR IP redaction)" } },
-    "/api/v1/seo/logs/prune": { "post": { "summary": "Prune raw crawler telemetry older than retention_days (default 90)" } },
+    "/api/v1/media/update": { "post": { "summary": "Update media metadata (alt, caption, folder)" } },
+    "/api/v1/media/replace": { "post": { "summary": "Replace media asset bytes in place" } },
+    "/api/v1/media/import-url": { "post": { "summary": "SSRF-safe remote image import into Media Library" } },
+    "/api/v1/ai/status": { "get": { "summary": "Authenticated fail-open capability probe for configured AI/TTS sidecars" } },
+    "/api/v1/ai/grammar": { "post": { "summary": "Check grammar and return word-level diff tokens" } },
+    "/api/v1/ai/rewrite": { "post": { "summary": "Rewrite text with plausibility guard and diff tokens" } },
+    "/api/v1/ai/detect": { "post": { "summary": "Run originality check on draft copy" } },
+    "/api/v1/ai/tts": { "post": { "summary": "Synthesize chunked WAV narration into Media Library" } },
+    "/api/v1/preview": { "post": { "summary": "Server fallback for live HTML + Markdown + SEO Audit preview" } },
+    "/api/v1/scheduler/run": { "post": { "summary": "Trigger scheduled publish/unpublish check" } },
+    "/api/v1/seo/site-health": { "get": { "summary": "Site-wide SEO health, orphans, broken links, redirect chains, duplicate meta" } },
+    "/api/v1/seo/crawler-pulse": { "get": { "summary": "Verified vs spoofed Search & AI crawler pulse, waste breakdown & diagnostics" } },
+    "/api/v1/seo/setup-snippets": { "get": { "summary": "Admin onboarding snippets for VPS log tailer, Cloudflare Worker & Next.js SDK (auth required)" } },
+    "/api/v1/seo/bot-ranges/refresh": { "post": { "summary": "Refresh official IPv4/IPv6 crawler CIDR allowlist" } },
+    "/api/v1/seo/logs/ingest": { "post": { "summary": "Ingest Nginx/Cloudflare access logs or SDK telemetry batches (seo:ingest scope)" } },
+    "/api/v1/seo/logs/prune": { "post": { "summary": "Prune raw crawler telemetry older than retention_days" } },
     "/api/v1/integrations": {
-      "get": { "summary": "Get validated SiteIntegrations (GA4, GTM, Plausible, Umami, Cloudflare, Clarity, Bing, IndexNow)" },
+      "get": { "summary": "Get validated SiteIntegrations (auth required)" },
       "post": { "summary": "Validate IDs and save SiteIntegrations" }
     },
     "/api/v1/webhooks": {
-      "get": { "summary": "List outbound webhook subscriptions" },
-      "post": { "summary": "Register SSRF-validated webhook subscription for Zapier/n8n/CI/Slack" },
+      "get": { "summary": "List outbound webhook subscriptions (auth required)" },
+      "post": { "summary": "Register SSRF-validated webhook subscription" },
       "delete": { "summary": "Delete webhook subscription (?id=...)" }
     },
-    "/api/v1/forms/submit": { "post": { "summary": "Public honeypot-guarded form submission endpoint for SSR & headless stacks" } },
+    "/api/v1/webhooks/deliveries": { "get": { "summary": "List recent webhook delivery logs (auth required)" } },
+    "/api/v1/webhooks/trigger": { "post": { "summary": "Manually test-fire a webhook subscription" } },
+    "/api/v1/forms/submit": { "post": { "summary": "Public rate-limited, honeypot-guarded form submission endpoint (JSON -> 200 OK or application/x-www-form-urlencoded -> 303 See Other)" } },
     "/api/v1/forms/submissions": {
-      "get": { "summary": "List stored form submissions (Admin/API)" },
+      "get": { "summary": "List stored form submissions (auth required)" },
       "delete": { "summary": "Delete form submission (?id=...)" }
     },
+    "/api/v1/system/backup": { "get": { "summary": "Export full portable JSON backup (super_admin)" } },
+    "/api/v1/system/diagnostic": { "get": { "summary": "Export non-secret diagnostic bundle (super_admin)" } },
+    "/api/v1/system/upgrades/status": { "get": { "summary": "Get active version, release channel, snapshots & settings (super_admin)" } },
+    "/api/v1/system/upgrades/settings": { "post": { "summary": "Update channel & auto-check settings (super_admin)" } },
+    "/api/v1/system/upgrades/check": { "post": { "summary": "Check Ed25519-signed release feed (super_admin)" } },
+    "/api/v1/system/upgrades/preflight": { "post": { "summary": "Run pre-flight schema/template conflict check (super_admin)" } },
+    "/api/v1/system/upgrades/apply": { "post": { "summary": "Apply verified binary upgrade with snapshot (super_admin)" } },
+    "/api/v1/system/upgrades/rollback": { "post": { "summary": "Restore pre-upgrade snapshot by snapshot_id (super_admin)" } },
+    "/mcp": { "post": { "summary": "Streamable HTTP Model Context Protocol endpoint (17 core tools incl. preview_migration & commit_migration, 19 with AI sidecar)" } },
     "/media/{id}": { "get": { "summary": "Serve uploaded media with immutable cache headers and HTTP 206 Range streaming" } },
     "/": { "get": { "summary": "Dual-Mode SSR HTML (with ETag/304) and /index.md twin" } },
+    "/robots.txt": { "get": { "summary": "Custom robots.txt from SiteLayout or default pointing to /sitemap.xml" } },
     "/sitemap.xml": { "get": { "summary": "XML sitemap of published entries" } },
     "/rss.xml": { "get": { "summary": "RSS 2.0 feed of published entries" } },
-    "/llms.txt": { "get": { "summary": "AI-discovery manifest linking HTML and .md twins" } }
+    "/llms.txt": { "get": { "summary": "AI-discovery manifest linking HTML and .md twins" } },
+    "/llms-full.txt": { "get": { "summary": "Full concatenated Markdown corpus of all published indexable entries" } }
   }
 }

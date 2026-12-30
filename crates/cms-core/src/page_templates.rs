@@ -334,8 +334,8 @@ pub fn validate_page_template(tpl: &PageTemplate) -> Result<(), Vec<String>> {
     }
     errors.extend(validate_layout_overrides(&tpl.overrides, "overrides."));
 
-    if tpl.scoped_css.len() > 16_384 {
-        errors.push("scoped_css exceeds 16 KB limit.".to_string());
+    if tpl.scoped_css.len() > 65_536 {
+        errors.push("scoped_css exceeds 64 KB limit.".to_string());
     }
     let lower_css = tpl.scoped_css.to_ascii_lowercase();
     if lower_css.contains("</style")
@@ -472,6 +472,7 @@ mod tests {
                 robots: None,
                 og_image: None,
                 og_image_alt: None,
+                extra_json_ld: None,
             },
             author: Some("Editorial Team".to_string()),
             tags: vec![],

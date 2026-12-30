@@ -12,11 +12,10 @@
 
 use crate::ai::{self, AiSlotGuard};
 use crate::config::CmsConfig;
+use crate::http_client::{connect_tls, decode_chunked_body_bounded, parse_http_url};
 use crate::server::{log_audit, now_iso_utc, AuthIdentity};
 use crate::storage::{CmsStorage, RedirectRule};
 use crate::webhooks::dispatch_webhooks_async;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
@@ -237,7 +236,9 @@ fn required_perm_for_tool(name: &str) -> Option<&'static str> {
         | "ai_grammar_or_rewrite"
         | "ai_originality_check" => Some("entries:write"),
         "audit_page_seo" | "get_site_health" | "get_crawler_pulse" => Some("seo:read"),
-        "upsert_page_template" | "upsert_redirect" => Some("settings:write"),
+        "upsert_page_template" | "upsert_redirect" | "preview_migration" | "commit_migration" => {
+            Some("settings:write")
+        }
         _ => None,
     }
 }
@@ -447,6 +448,42 @@ fn build_tool_catalog(cfg: &CmsConfig) -> Vec<Value> {
                 "properties": {}
             }
         }),
+        json!({
+            "name": "preview_migration",
+            "description": "Dry-run a CMS migration (wordpress_wxr, wordpress_api, ghost_json, markdown, csv_json, or sitemap) with zero writes. Returns entry diffs, auto-301 redirect plan, media URLs, warnings, and projected SEO scores.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                    "source": { "type": "string", "enum": ["wordpress_wxr", "wordpress_api", "ghost_json", "markdown", "csv_json", "sitemap"] },
+                    "raw_content": { "type": "string" },
+                    "markdown_files": { "type": "array" },
+                    "site_url": { "type": "string" },
+                    "max_pages": { "type": "integer" },
+                    "path_filter": { "type": "string" },
+                    "field_mapping": { "type": "object" },
+                    "options": { "type": "object" }
+                }
+            }
+        }),
+        json!({
+            "name": "commit_migration",
+            "description": "Commit a CMS migration with an automatic pre-migration snapshot for rollback, persisting converted entries, auto-301 redirects, and optional media.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                    "source": { "type": "string", "enum": ["wordpress_wxr", "wordpress_api", "ghost_json", "markdown", "csv_json", "sitemap"] },
+                    "raw_content": { "type": "string" },
+                    "markdown_files": { "type": "array" },
+                    "site_url": { "type": "string" },
+                    "max_pages": { "type": "integer" },
+                    "path_filter": { "type": "string" },
+                    "field_mapping": { "type": "object" },
+                    "options": { "type": "object" }
+                }
+            }
+        }),
     ];
 
     if cfg.ai_sidecar_url.is_some() {
@@ -529,6 +566,8 @@ fn handle_tools_call(
         "list_page_templates" => exec_list_page_templates(storage),
         "upsert_page_template" => exec_upsert_page_template(storage, identity, &args),
         "list_schemas" => exec_list_schemas(storage),
+        "preview_migration" => exec_preview_migration(cfg, storage, &args),
+        "commit_migration" => exec_commit_migration(cfg, storage, identity, &args),
         "ai_grammar_or_rewrite" => exec_ai_grammar_or_rewrite(cfg, &args),
         "ai_originality_check" => exec_ai_originality_check(cfg, &args),
         _ => unreachable!(),
@@ -634,6 +673,25 @@ fn exec_upsert_page(
     let existing = storage.get_entry_by_slug(&slug).ok().flatten();
     let is_new = existing.is_none();
 
+    if is_author_session(identity) {
+        if existing.as_ref().map(|e| e.status == EntryStatus::Published).unwrap_or(false) {
+            return tool_err("Forbidden: Author role cannot overwrite or unpublish an already-published page.");
+        }
+        let wants_pub_sched = args
+            .get("publish_at")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let wants_unpub_sched = args
+            .get("unpublish_at")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if wants_pub_sched || wants_unpub_sched {
+            return tool_err("Forbidden: Author role cannot set publish_at or unpublish_at.");
+        }
+    }
+
     let mut entry = existing.unwrap_or_else(|| {
         let clean_id = slug.trim_matches('/').replace('/', "_");
         ContentEntry {
@@ -648,6 +706,7 @@ fn exec_upsert_page(
             robots: None,
             og_image: None,
             og_image_alt: None,
+            extra_json_ld: None,
         },
         author: None,
         tags: Vec::new(),
@@ -856,6 +915,24 @@ fn exec_set_page_status(
         Ok(None) => return tool_err(format!("Page not found: '{slug}'")),
         Err(e) => return tool_err(format!("Storage error: {e}")),
     };
+    if is_author_session(identity) {
+        if entry.status == EntryStatus::Published {
+            return tool_err("Forbidden: Author role cannot unpublish or archive an already-published page.");
+        }
+        let wants_pub_sched = args
+            .get("publish_at")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let wants_unpub_sched = args
+            .get("unpublish_at")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if wants_pub_sched || wants_unpub_sched {
+            return tool_err("Forbidden: Author role cannot schedule publish_at or unpublish_at.");
+        }
+    }
     let now = now_iso_utc();
     entry.status = status;
     entry.review_stage = rev_stage;
@@ -1170,6 +1247,60 @@ fn exec_list_schemas(storage: &CmsStorage) -> Value {
     match storage.list_schemas() {
         Ok(list) => tool_ok(json!({ "count": list.len(), "schemas": list })),
         Err(e) => tool_err(format!("Failed listing schemas: {e}")),
+    }
+}
+
+fn exec_preview_migration(cfg: &CmsConfig, storage: &CmsStorage, args: &Value) -> Value {
+    let req: crate::migrate::runner::MigrationRequest = match serde_json::from_value(args.clone()) {
+        Ok(r) => r,
+        Err(e) => return tool_err(format!("Invalid migration arguments: {e}")),
+    };
+    match crate::migrate::runner::run_migration_preview(&req, cfg, storage) {
+        Ok(resp) => tool_ok(json!({
+            "preview": resp.preview,
+            "skipped_items": resp.skipped_items,
+            "detected_headers": resp.detected_headers,
+            "effective_mapping": resp.effective_mapping
+        })),
+        Err(e) => tool_err(e),
+    }
+}
+
+fn exec_commit_migration(
+    cfg: &CmsConfig,
+    storage: &Arc<CmsStorage>,
+    identity: &AuthIdentity,
+    args: &Value,
+) -> Value {
+    let req: crate::migrate::runner::MigrationRequest = match serde_json::from_value(args.clone()) {
+        Ok(r) => r,
+        Err(e) => return tool_err(format!("Invalid migration arguments: {e}")),
+    };
+    let actor = match identity {
+        AuthIdentity::AdminSession(u) => format!("mcp:{}", u.email),
+        AuthIdentity::ScopedToken(t) => format!("mcp:token:{}", t.name),
+        AuthIdentity::EnvMasterToken => "mcp:master_token".to_string(),
+        _ => "mcp:admin".to_string(),
+    };
+    match crate::migrate::runner::run_migration_commit(&req, cfg, storage, &actor) {
+        Ok(report) => {
+            log_audit(
+                storage,
+                identity,
+                "mcp:commit_migration",
+                &report.snapshot_id,
+                &format!(
+                    "source={:?}, created={}, overwritten={}, renamed={}, redirects={}",
+                    report.source,
+                    report.created,
+                    report.overwritten,
+                    report.renamed,
+                    report.redirects_created
+                ),
+            );
+            tool_ok(json!({ "report": report }))
+        }
+        Err(e) => tool_err(e),
     }
 }
 
@@ -1502,33 +1633,16 @@ struct ParsedMcpUrl {
 }
 
 fn parse_mcp_url(raw: &str) -> Result<ParsedMcpUrl, String> {
-    let trimmed = raw.trim();
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
+    let parsed = parse_http_url(raw, false)?;
+    let path = if parsed.path_and_query == "/" && !raw.trim().ends_with('/') {
+        "/mcp".to_string()
     } else {
-        return Err("MCP URL must start with http:// or https://".to_string());
+        parsed.path_and_query
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/mcp".to_string()),
-    };
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| format!("Invalid port in MCP URL: '{p}'"))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), if is_https { 443 } else { 80 })
-    };
-    if host.is_empty() {
-        return Err("MCP URL host cannot be empty".to_string());
-    }
     Ok(ParsedMcpUrl {
-        is_https,
-        host,
-        port,
+        is_https: parsed.is_https,
+        host: parsed.host,
+        port: parsed.port,
         path,
     })
 }
@@ -1537,35 +1651,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn decode_chunked(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&input[..pos])
-            .map_err(|_| "Invalid chunk size encoding".to_string())?;
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let sz = usize::from_str_radix(hex, 16)
-            .map_err(|_| "Invalid chunk length".to_string())?;
-        if sz == 0 {
-            break;
-        }
-        input = &input[pos + 2..];
-        if input.len() < sz {
-            return Err("Truncated chunked MCP response".to_string());
-        }
-        if out.len().saturating_add(sz) > max_bytes {
-            return Err("MCP response exceeded maximum size".to_string());
-        }
-        out.extend_from_slice(&input[..sz]);
-        input = if input.len() >= sz + 2 {
-            &input[sz + 2..]
-        } else {
-            &[]
-        };
-    }
-    Ok(out)
+fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    decode_chunked_body_bounded(input, max_bytes)
 }
 
 fn read_http_resp<R: Read>(mut stream: R) -> Result<(u16, Vec<u8>), String> {
@@ -1689,18 +1776,8 @@ fn http_post_mcp(
     req.push_str("\r\n");
 
     if parsed.is_https {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| "TLS init failed".to_string())?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = ServerName::try_from(parsed.host.clone())
-            .map_err(|_| "Invalid TLS server name".to_string())?;
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
+        let mut tls = connect_tls(tcp, &parsed.host)
             .map_err(|_| "TLS handshake init failed".to_string())?;
-        let mut tls = StreamOwned::new(conn, tcp);
         tls.write_all(req.as_bytes())
             .and_then(|_| tls.write_all(body))
             .and_then(|_| tls.flush())
@@ -1810,12 +1887,12 @@ mod tests {
 
         let r1 = call(&cfg_no_ai, &store1, &id, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
         let names1: Vec<&str> = r1["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names1.len(), 15);
+        assert_eq!(names1.len(), 17);
         assert!(!names1.contains(&"ai_grammar_or_rewrite"));
 
         let r2 = call(&cfg_ai, &store2, &id, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
         let names2: Vec<&str> = r2["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names2.len(), 17);
+        assert_eq!(names2.len(), 19);
         assert!(names2.contains(&"ai_grammar_or_rewrite"));
         assert!(names2.contains(&"ai_originality_check"));
 
@@ -2068,6 +2145,48 @@ mod tests {
         assert_eq!(parsed["result"]["serverInfo"]["name"], "zeeml-cms");
 
         handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_preview_and_commit_migration_respects_rbac() {
+        let (cfg, storage, dir) = make_env(None);
+        let ro_id = AuthIdentity::ScopedToken(ApiToken {
+            id: "t-ro".to_string(),
+            name: "RO".to_string(),
+            description: "read only".to_string(),
+            token_hash: String::new(),
+            token_prefix: "zcms_ro".to_string(),
+            scope: "read_only".to_string(),
+            permissions: vec![],
+            created_at_epoch_sec: 0,
+            expires_at_epoch_sec: None,
+            last_used_at_epoch_sec: None,
+        });
+        let admin_id = AuthIdentity::EnvMasterToken;
+        let wxr = "<rss><channel><item><title>MCP Migrated</title><link>https://old.example/2025/mcp-mig/</link><content:encoded><![CDATA[<p>Migrated via MCP tool call cleanly.</p>]]></content:encoded><wp:post_type>post</wp:post_type><wp:status>publish</wp:status><wp:post_name>mcp-mig</wp:post_name></item></channel></rss>";
+
+        let call_prev = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "preview_migration", "arguments": { "source": "wordpress_wxr", "raw_content": wxr } }
+        });
+        let ro_resp = call(&cfg, &storage, &ro_id, call_prev.clone()).unwrap();
+        assert_eq!(ro_resp["error"]["code"], -32001);
+
+        let ok_prev = call(&cfg, &storage, &admin_id, call_prev).unwrap();
+        assert_eq!(ok_prev["result"]["isError"], false);
+        assert_eq!(ok_prev["result"]["structuredContent"]["preview"]["create_count"], 1);
+        assert!(storage.get_entry_by_slug("/mcp-mig").unwrap().is_none());
+
+        let call_commit = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "commit_migration", "arguments": { "source": "wordpress_wxr", "raw_content": wxr } }
+        });
+        let ok_commit = call(&cfg, &storage, &admin_id, call_commit).unwrap();
+        assert_eq!(ok_commit["result"]["isError"], false);
+        assert!(ok_commit["result"]["structuredContent"]["report"]["snapshot_id"].as_str().is_some());
+        assert!(storage.get_entry_by_slug("/mcp-mig").unwrap().is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,9 @@
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use subtle::ConstantTimeEq;
 
 /// Guardrail #10: Blocks loopback, RFC1918 private, link-local, CGNAT, and multicast CIDRs
 /// so the built-in site spider and bot verifier cannot be abused for SSRF.
-#[allow(dead_code)]
 pub fn is_ssrf_safe_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_ipv4(v4),
@@ -97,20 +98,27 @@ pub fn classify_bot_category(bot_family: &str) -> &'static str {
     }
 }
 
-/// Constant-time byte slice comparison to prevent timing attacks on API tokens.
+/// Constant-time comparison via SHA-256 digests and `subtle::ConstantTimeEq`
+/// to prevent timing leaks on both token contents and length.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    bool::from(ha.ct_eq(&hb))
+}
+
+fn origin_host_matches(url_like: &str, host: &str) -> bool {
+    let stripped = url_like
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url_like.trim().strip_prefix("http://"))
+        .unwrap_or("");
+    let extracted = stripped.split('/').next().unwrap_or("");
+    !extracted.is_empty() && extracted.eq_ignore_ascii_case(host)
 }
 
 /// CSRF Origin check for browser write requests: if an `Origin` header is present,
 /// its host[:port] must match the request's `Host` header.
+#[cfg(test)]
 pub fn is_same_origin_csrf_safe(origin_hdr: Option<&str>, host_hdr: Option<&str>) -> bool {
     let Some(origin) = origin_hdr.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return true; // Non-browser CLI/server clients without Origin header
@@ -118,12 +126,50 @@ pub fn is_same_origin_csrf_safe(origin_hdr: Option<&str>, host_hdr: Option<&str>
     let Some(host) = host_hdr.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let stripped = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .unwrap_or("");
-    let origin_host = stripped.split('/').next().unwrap_or("");
-    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+    origin_host_matches(origin, host)
+}
+
+/// Extended CSRF check adding `Sec-Fetch-Site` and `Referer` verification, and requiring
+/// at least one same-origin browser signal on cookie-authenticated write requests.
+pub fn is_same_origin_csrf_safe_ext(
+    origin_hdr: Option<&str>,
+    referer_hdr: Option<&str>,
+    sec_fetch_site_hdr: Option<&str>,
+    host_hdr: Option<&str>,
+    cookie_auth: bool,
+) -> bool {
+    let origin = origin_hdr.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let referer = referer_hdr.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let sfs = sec_fetch_site_hdr.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let host = host_hdr.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    if let Some(o) = origin {
+        let Some(h) = host else { return false; };
+        if !origin_host_matches(o, h) {
+            return false;
+        }
+    }
+    if let Some(site) = sfs {
+        if site.eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    if let Some(r) = referer {
+        let Some(h) = host else { return false; };
+        if !origin_host_matches(r, h) {
+            return false;
+        }
+    }
+    if cookie_auth && origin.is_none() {
+        let sfs_ok = sfs
+            .map(|s| s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none"))
+            .unwrap_or(false);
+        let referer_ok = referer.is_some();
+        if !sfs_ok && !referer_ok {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -158,5 +204,14 @@ mod tests {
         assert!(is_same_origin_csrf_safe(Some("http://127.0.0.1:5090"), Some("127.0.0.1:5090")));
         assert!(!is_same_origin_csrf_safe(Some("https://evil.com"), Some("127.0.0.1:5090")));
         assert!(!is_same_origin_csrf_safe(Some("null"), Some("127.0.0.1:5090")));
+
+        // Extended CSRF guard
+        assert!(!is_same_origin_csrf_safe_ext(None, None, None, Some("127.0.0.1:5090"), true));
+        assert!(is_same_origin_csrf_safe_ext(None, None, None, Some("127.0.0.1:5090"), false));
+        assert!(is_same_origin_csrf_safe_ext(None, None, Some("same-origin"), Some("127.0.0.1:5090"), true));
+        assert!(!is_same_origin_csrf_safe_ext(None, None, Some("cross-site"), Some("127.0.0.1:5090"), true));
+        assert!(is_same_origin_csrf_safe_ext(None, Some("http://127.0.0.1:5090/admin"), None, Some("127.0.0.1:5090"), true));
+        assert!(!is_same_origin_csrf_safe_ext(None, Some("https://evil.example/x"), None, Some("127.0.0.1:5090"), true));
+        assert!(!is_same_origin_csrf_safe_ext(Some("https://evil.example"), None, Some("same-origin"), Some("127.0.0.1:5090"), true));
     }
 }

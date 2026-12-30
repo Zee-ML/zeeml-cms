@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const TAILER_CURSORS_META_KEY: &str = "log_tailer_cursors_v1";
 const INITIAL_BACKFILL_BYTES: u64 = 256 * 1024;
@@ -29,12 +29,7 @@ pub struct LogTailerStatus {
     pub last_error: Option<String>,
 }
 
-fn now_epoch_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+use crate::http_client::now_epoch_sec;
 
 #[cfg(unix)]
 fn file_identifier(meta: &fs::Metadata) -> u64 {

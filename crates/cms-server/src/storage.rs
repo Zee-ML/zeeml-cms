@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
     is_builtin_page_template_id, validate_component_schema, validate_entry, validate_page_template,
     validate_schema, Block, ComponentSchema, ContentEntry, ContentTypeSchema, CustomThemeShell,
@@ -274,7 +273,7 @@ pub struct PublicApiPolicy {
     pub entries_read: bool,
     #[serde(default = "default_true")]
     pub media_read: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "theme_read")]
     pub theme_layout_read: bool,
     #[serde(default = "default_true")]
     pub schemas_read: bool,
@@ -422,11 +421,25 @@ pub struct CmsStorage {
     media_dir: PathBuf,
 }
 
-fn now_epoch_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+use crate::http_client::now_epoch_sec;
+
+fn prune_crawl_events_table(
+    table: &mut redb::Table<'_, u64, &str>,
+    max_retained: usize,
+) -> Result<(), String> {
+    let total = table.len().map_err(|e| e.to_string())? as usize;
+    if total > max_retained {
+        let excess = total - max_retained;
+        let mut old_keys = Vec::with_capacity(excess);
+        for item in table.iter().map_err(|e| e.to_string())?.take(excess) {
+            let (k, _) = item.map_err(|e| e.to_string())?;
+            old_keys.push(k.value());
+        }
+        for k in old_keys {
+            let _ = table.remove(k);
+        }
+    }
+    Ok(())
 }
 
 impl CmsStorage {
@@ -467,6 +480,7 @@ impl CmsStorage {
                         robots: None,
                         og_image: None,
                         og_image_alt: None,
+                        extra_json_ld: None,
                     },
                     author: None,
                     tags: vec![],
@@ -930,13 +944,27 @@ impl CmsStorage {
         let Some(val) = table.get(token_hash.as_str()).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let session: AdminSession = serde_json::from_str(val.value()).map_err(|e| e.to_string())?;
+        let mut session: AdminSession = serde_json::from_str(val.value()).map_err(|e| e.to_string())?;
         if session.expires_at_epoch_sec < now_epoch_sec() {
             drop(table);
             drop(r);
             let _ = self.delete_session(raw_token);
             return Ok(None);
         }
+        let users_table = r.open_table(ADMIN_USERS_TABLE).map_err(|e| e.to_string())?;
+        let live_user = users_table
+            .get(session.email.to_ascii_lowercase().as_str())
+            .map_err(|e| e.to_string())?
+            .and_then(|v| serde_json::from_str::<AdminUser>(v.value()).ok());
+        drop(users_table);
+        drop(table);
+        drop(r);
+        let Some(user) = live_user else {
+            let _ = self.delete_session(raw_token);
+            return Ok(None);
+        };
+        session.role = user.role;
+        session.name = user.name;
         Ok(Some(session))
     }
 
@@ -953,6 +981,70 @@ impl CmsStorage {
         }
         w.commit().map_err(|e| e.to_string())?;
         Ok(existed)
+    }
+
+    pub fn revoke_sessions_for_email(
+        &self,
+        email: &str,
+        keep_token_hash: Option<&str>,
+    ) -> Result<usize, String> {
+        let clean_email = email.trim().to_ascii_lowercase();
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        let removed;
+        {
+            let mut table = w.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+            let to_remove: Vec<String> = table
+                .iter()
+                .map_err(|e| e.to_string())?
+                .filter_map(|item| item.ok())
+                .filter_map(|(k, v)| {
+                    let key = k.value().to_string();
+                    if keep_token_hash == Some(key.as_str()) {
+                        return None;
+                    }
+                    let sess = serde_json::from_str::<AdminSession>(v.value()).ok()?;
+                    if sess.email.eq_ignore_ascii_case(&clean_email) {
+                        Some(key)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            removed = to_remove.len();
+            for key in to_remove {
+                let _ = table.remove(key.as_str());
+            }
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
+    pub fn prune_expired_sessions(&self) -> Result<usize, String> {
+        let now = now_epoch_sec();
+        let w = self.cms_db.begin_write().map_err(|e| e.to_string())?;
+        let removed;
+        {
+            let mut table = w.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+            let expired: Vec<String> = table
+                .iter()
+                .map_err(|e| e.to_string())?
+                .filter_map(|item| item.ok())
+                .filter_map(|(k, v)| {
+                    let sess = serde_json::from_str::<AdminSession>(v.value()).ok()?;
+                    if sess.expires_at_epoch_sec < now {
+                        Some(k.value().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            removed = expired.len();
+            for key in expired {
+                let _ = table.remove(key.as_str());
+            }
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
     }
 
     // ---- Multi-User RBAC Management (P1) ----
@@ -1042,6 +1134,23 @@ impl CmsStorage {
             table
                 .insert(clean_email.as_str(), serialized.as_str())
                 .map_err(|e| e.to_string())?;
+            let mut sess_table = w.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+            let stale: Vec<String> = sess_table
+                .iter()
+                .map_err(|e| e.to_string())?
+                .filter_map(|item| item.ok())
+                .filter_map(|(k, v)| {
+                    let s = serde_json::from_str::<AdminSession>(v.value()).ok()?;
+                    if s.email.eq_ignore_ascii_case(&clean_email) {
+                        Some(k.value().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for key in stale {
+                let _ = sess_table.remove(key.as_str());
+            }
         }
         w.commit().map_err(|e| e.to_string())?;
         Ok(updated_pub)
@@ -1064,6 +1173,25 @@ impl CmsStorage {
                 .remove(clean_email.as_str())
                 .map_err(|e| e.to_string())?
                 .is_some();
+            if existed {
+                let mut sess_table = w.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+                let stale: Vec<String> = sess_table
+                    .iter()
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|item| item.ok())
+                    .filter_map(|(k, v)| {
+                        let s = serde_json::from_str::<AdminSession>(v.value()).ok()?;
+                        if s.email.eq_ignore_ascii_case(&clean_email) {
+                            Some(k.value().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for key in stale {
+                    let _ = sess_table.remove(key.as_str());
+                }
+            }
         }
         w.commit().map_err(|e| e.to_string())?;
         Ok(existed)
@@ -2002,17 +2130,6 @@ impl CmsStorage {
         Ok(existed)
     }
 
-    #[allow(dead_code)]
-    pub fn save_media(
-        &self,
-        filename: &str,
-        mime: &str,
-        alt: &str,
-        bytes: &[u8],
-    ) -> Result<MediaAsset, String> {
-        self.save_media_in_folder(filename, mime, alt, "", "/", bytes)
-    }
-
     pub fn save_media_in_folder(
         &self,
         filename: &str,
@@ -2258,6 +2375,7 @@ impl CmsStorage {
     }
 
     pub fn record_crawl_event(&self, event: &CrawlEvent) -> Result<(), String> {
+        const MAX_CRAWL_EVENTS_RETAINED: usize = 50_000;
         let serialized = serde_json::to_string(event).map_err(|e| e.to_string())?;
         let w = self.crawl_db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -2273,6 +2391,7 @@ impl CmsStorage {
             table
                 .insert(next_id, serialized.as_str())
                 .map_err(|e| e.to_string())?;
+            prune_crawl_events_table(&mut table, MAX_CRAWL_EVENTS_RETAINED)?;
         }
         w.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -2307,19 +2426,7 @@ impl CmsStorage {
                     .map_err(|e| e.to_string())?;
                 next_id += 1;
             }
-            // Enforce rolling ring-buffer cap so cms_crawl.redb cannot grow unbounded under floods
-            let total = table.len().map_err(|e| e.to_string())? as usize;
-            if total > MAX_CRAWL_EVENTS_RETAINED {
-                let excess = total - MAX_CRAWL_EVENTS_RETAINED;
-                let mut old_keys = Vec::with_capacity(excess);
-                for item in table.iter().map_err(|e| e.to_string())?.take(excess) {
-                    let (k, _) = item.map_err(|e| e.to_string())?;
-                    old_keys.push(k.value());
-                }
-                for k in old_keys {
-                    let _ = table.remove(k);
-                }
-            }
+            prune_crawl_events_table(&mut table, MAX_CRAWL_EVENTS_RETAINED)?;
         }
         w.commit().map_err(|e| e.to_string())?;
         Ok(events.len())
@@ -2432,7 +2539,9 @@ mod tests {
         png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
         png.extend_from_slice(&800u32.to_be_bytes());
         png.extend_from_slice(&600u32.to_be_bytes());
-        let asset = store.save_media("hero.png", "image/png", "Hero", &png).unwrap();
+        let asset = store
+            .save_media_in_folder("hero.png", "image/png", "Hero", "", "/", &png)
+            .unwrap();
         assert_eq!((asset.width, asset.height), (800, 600));
         assert!(store.read_media_bytes(&asset.id).unwrap().is_some());
         assert!(store.delete_media(&asset.id).unwrap());
@@ -2654,6 +2763,50 @@ mod tests {
             auth_logo_url: None,
         };
         assert!(store.set_admin_branding(&bad).is_err());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sessions_revoked_on_role_change_delete_and_password_change() {
+        let tmp = std::env::temp_dir().join(format!("zeeml_cms_sess_rev_test_{}", now_epoch_sec()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = CmsStorage::open(&tmp).expect("open temp store");
+
+        let _owner = store
+            .create_first_admin("Owner", "owner@zeeml.test", "OwnerPass123!")
+            .unwrap();
+        let editor = store
+            .create_admin_user("Editor", "editor@zeeml.test", "EditorPass123!", "editor")
+            .unwrap();
+
+        let (tok1, _) = store.create_session(&editor, 3600).unwrap();
+        let (tok2, _) = store.create_session(&editor, 3600).unwrap();
+        assert!(store.validate_session(&tok1).unwrap().is_some());
+        assert!(store.validate_session(&tok2).unwrap().is_some());
+
+        // Password change revokes other sessions while keeping caller session
+        let keep_hash = sha256_hex(tok1.as_bytes());
+        store
+            .change_admin_password("editor@zeeml.test", "EditorPass123!", "EditorNewPass456!")
+            .unwrap();
+        let revoked = store
+            .revoke_sessions_for_email("editor@zeeml.test", Some(&keep_hash))
+            .unwrap();
+        assert_eq!(revoked, 1);
+        assert!(store.validate_session(&tok1).unwrap().is_some());
+        assert!(store.validate_session(&tok2).unwrap().is_none());
+
+        // Role change atomically revokes remaining sessions
+        store.update_admin_role("editor@zeeml.test", "author").unwrap();
+        assert!(store.validate_session(&tok1).unwrap().is_none());
+
+        // New session reflects live role and disappears on user delete
+        let (tok3, _) = store.create_session(&editor, 3600).unwrap();
+        assert_eq!(store.validate_session(&tok3).unwrap().unwrap().role, "author");
+        assert!(store.delete_admin_user("editor@zeeml.test").unwrap());
+        assert!(store.validate_session(&tok3).unwrap().is_none());
 
         drop(store);
         let _ = fs::remove_dir_all(&tmp);

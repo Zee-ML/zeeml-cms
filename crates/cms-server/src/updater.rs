@@ -1,17 +1,11 @@
 use crate::crypto::sha256_hex;
-use crate::guardrails::is_ssrf_safe_ip;
+use crate::http_client::{http_get_bytes, parse_http_url};
 use crate::storage::CmsStorage;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_CMS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CURRENT_DB_SCHEMA_VERSION: u32 = 1;
@@ -283,73 +277,9 @@ pub fn detect_runtime_mode() -> &'static str {
     }
 }
 
-fn now_epoch_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+use crate::http_client::now_epoch_sec;
 
 // ---- Pure-Rust HTTPS/HTTP Fetcher (SSRF-Safe) ----
-
-fn parse_url(url: &str, require_https: bool) -> Result<(bool, String, u16, String), String> {
-    let trimmed = url.trim();
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        if require_https {
-            return Err("Update URL must use HTTPS in production mode".to_string());
-        }
-        (false, r)
-    } else {
-        return Err("Update URL must start with https:// (or http:// in dev)".to_string());
-    };
-    let (authority, path_part) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return Err("Invalid update URL authority".to_string());
-    }
-    let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str.parse::<u16>().map_err(|_| "Invalid port in update URL".to_string())?;
-        (h.to_string(), p)
-    } else {
-        (authority.to_string(), if is_https { 443 } else { 80 })
-    };
-    let clean_path: String = path_part
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-        .collect();
-    Ok((is_https, host, port, if clean_path.is_empty() { "/".to_string() } else { clean_path }))
-}
-
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("Malformed chunked HTTP response".to_string());
-        };
-        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("Invalid chunk size '{size_hex}'"))?;
-        pos += rel_end + 2;
-        if chunk_len == 0 {
-            break;
-        }
-        if pos + chunk_len > raw.len() {
-            return Err("Truncated chunked HTTP response".to_string());
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if raw[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        }
-    }
-    Ok(out)
-}
 
 pub(crate) fn fetch_bytes_http(
     url: &str,
@@ -357,91 +287,43 @@ pub(crate) fn fetch_bytes_http(
     require_https: bool,
     allow_local: bool,
 ) -> Result<Vec<u8>, String> {
-    let (is_https, host, port, path) = parse_url(url, require_https)?;
-    let lower = host.to_ascii_lowercase();
-    if !allow_local && (lower == "localhost" || lower.ends_with(".local")) {
-        return Err("Blocked local network update URL for security. Use a public https:// release server in production mode.".to_string());
-    }
-    let addrs: Vec<SocketAddr> = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| format!("Could not reach update server '{host}'. Check your internet connection, or set ZEEML_CMS_UPDATE_URL if you use a private release mirror."))?
-        .collect();
-    let addr = addrs
-        .into_iter()
-        .find(|a| allow_local || is_ssrf_safe_ip(a.ip()))
-        .ok_or_else(|| format!("Blocked update server '{host}' because it resolved to a private or local network address. Use a public https:// release server."))?;
-
-    let timeout = Duration::from_secs(FETCH_TIMEOUT_SECS);
-    let tcp = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|_| format!("Could not connect to update server '{host}:{port}' (timed out or refused). Check your internet/firewall settings and try again."))?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeeML-CMS/{CURRENT_CMS_VERSION}\r\nAccept: application/json, application/octet-stream\r\nConnection: close\r\n\r\n"
-    );
-
-    let mut raw = Vec::new();
-    if is_https {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS config error: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|_| format!("Invalid TLS server name: {host}"))?;
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
-            .map_err(|e| format!("TLS init error: {e}"))?;
-        let mut tls = StreamOwned::new(conn, tcp);
-        tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        tls.flush().map_err(|e| e.to_string())?;
-        let mut limited = tls.take((max_bytes + 8192) as u64);
-        limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    } else {
-        let mut stream = tcp;
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        stream.flush().map_err(|e| e.to_string())?;
-        let mut limited = stream.take((max_bytes + 8192) as u64);
-        limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    }
-
-    let split_pos = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Malformed HTTP response from update server".to_string())?;
-    let header_str = String::from_utf8_lossy(&raw[..split_pos]);
-    let status = header_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status == 404 {
+    let parsed = parse_http_url(url, require_https).map_err(|e| {
+        if e.contains("HTTPS") {
+            "Update URL must use HTTPS in production mode".to_string()
+        } else {
+            format!("Invalid update URL: {e}")
+        }
+    })?;
+    let host = parsed.host;
+    let resp = http_get_bytes(
+        url,
+        "application/json, application/octet-stream",
+        &[],
+        max_bytes,
+        FETCH_TIMEOUT_SECS,
+        require_https,
+        allow_local,
+    )
+    .map_err(|e| {
+        if e.contains("localhost") || e.contains("private/loopback") {
+            format!("Blocked update server '{host}' because it resolved to a private or local network address. Use a public https:// release server.")
+        } else if e.contains("DNS resolution") {
+            format!("Could not reach update server '{host}'. Check your internet connection, or set ZEEML_CMS_UPDATE_URL if you use a private release mirror.")
+        } else if e.contains("Could not connect") {
+            format!("Could not connect to update server '{host}:{}' (timed out or refused). Check your internet/firewall settings and try again.", parsed.port)
+        } else if e.contains("exceeds") {
+            format!("Downloaded update payload exceeds {max_bytes} byte limit")
+        } else {
+            e
+        }
+    })?;
+    if resp.status == 404 {
         return Err(format!("No release feed was found at '{host}' (HTTP 404). No public upgrades are published at this URL yet, or your ZEEML_CMS_UPDATE_URL needs updating."));
     }
-    if status != 200 {
-        return Err(format!("Update server '{host}' returned HTTP {status}. Please try again in a few minutes or check your release feed URL."));
+    if resp.status != 200 {
+        return Err(format!("Update server '{host}' returned HTTP {}. Please try again in a few minutes or check your release feed URL.", resp.status));
     }
-    let is_chunked = header_str.lines().any(|line| {
-        if let Some((k, v)) = line.split_once(':') {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        } else {
-            false
-        }
-    });
-    let raw_body = &raw[split_pos + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(raw_body)?
-    } else {
-        raw_body.to_vec()
-    };
-    if body.len() > max_bytes {
-        return Err(format!("Downloaded update payload exceeds {max_bytes} byte limit"));
-    }
-    Ok(body)
+    Ok(resp.body)
 }
 
 pub fn fetch_and_verify_manifest(
@@ -599,7 +481,7 @@ pub fn run_preflight_check(
             title: "Container environment detected (read-only binary)".to_string(),
             plain_explanation: "In-place binary replacement does not persist across Docker container restarts. You can still apply database/theme auto-fixes here, then pull the new container image.".to_string(),
             affected_target: "Runtime Container".to_string(),
-            recommended_fix: format!("Apply DB/theme fixes now, then run: docker pull zeeml/cms:v{target_ver}"),
+            recommended_fix: format!("Apply DB/theme fixes now, then run: docker pull ghcr.io/zee-ml/zeeml-cms:v{target_ver}"),
             auto_fixable: true,
             default_decision: "accept_fix".to_string(),
             metadata: HashMap::new(),
@@ -799,6 +681,13 @@ pub fn rollback_to_snapshot(
             for item in arr {
                 if let Ok(tpl) = serde_json::from_value::<zeeml_cms_core::PageTemplate>(item.clone()) {
                     let _ = storage.put_page_template(&tpl);
+                }
+            }
+        }
+        if let Some(arr) = v.get("redirects").and_then(|a| a.as_array()) {
+            for item in arr {
+                if let Ok(r) = serde_json::from_value::<crate::storage::RedirectRule>(item.clone()) {
+                    let _ = storage.put_redirect(&r);
                 }
             }
         }

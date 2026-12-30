@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to ZeeML CMS are documented in this file.
+
+## [1.3.0] - Unreleased (Target: 2026-01-06)
+
+### Added
+- **Zero-SEO-Loss 5-Source Migration Engine:** Import from WordPress WXR XML or live WP REST API, Ghost JSON, Markdown/MDX folders (Hugo, Jekyll, Astro), CSV/JSON (Webflow, Strapi), and `sitemap.xml` crawlers via CLI (`zeeml-cms migrate`), Admin UI (**Migrate Site**), or MCP (`preview_migration`, `commit_migration`). Includes dry-run previews, automatic `301` redirect preservation, SSRF-safe media localization, atomic pre-migration snapshots, and 1-click rollback.
+- **Static Site Exporter (`zeeml-cms export`):** Export published HTML pages, Markdown twins (plus `<slug>/index.md` with `--trailing-slash`), `robots.txt`, `sitemap.xml`, `rss.xml`, `llms.txt`, `llms-full.txt`, optional IndexNow key file, streaming media assets, Apache `.htaccess`, and Cloudflare Pages / Netlify `_redirects` for zero-VPS shared hosting.
+- **Native Zero-JS `ContactForm` Block:** 16th typed block variant rendering semantic `<form method="POST">` with accessible labels, hidden `_hp` honeypot, optional external `action_url` for static-exported sites, and dual JSON + `application/x-www-form-urlencoded` handling on `POST /api/v1/forms/submit` (`303 See Other` with `Cache-Control: no-store` confirmation banner).
+- **Trailing-Slash Auto-`301` & `/llms-full.txt`:** Automatic `301` redirects from `/slug/` to `/slug`, `/slug/index.md` to `/slug.md`, and `/llms-txt` to `/llms.txt` (explicit redirect rules always take precedence). Added full Markdown corpus endpoint at `GET /llms-full.txt`.
+- **Editable `/robots.txt` & AI Crawler Preset:** Added `SiteLayout.custom_robots_txt` (`<= 16 KB`, control-byte validated) with a one-click AI crawler preset (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `Google-Extended`) in Admin Studio.
+- **`64 KB` Custom CSS & Per-Entry `extra_json_ld`:** Raised `custom_css` and `scoped_css` limits from `16 KB` to `64 KB` (keeping all CSS sanitizers intact) and added validated `SeoMeta.extra_json_ld` merged directly into the single JSON-LD `@graph`.
+- **API Ergonomics:** `POST /api/v1/entries` auto-fills server-managed `id`, timestamps, and `canonical_path`. `DELETE /api/v1/redirects` accepts both `from` and `from_path`. `PublicApiPolicy` accepts `theme_read` as an alias for `theme_layout_read`.
+
+### Security & Reliability
+- Invalid or revoked `Authorization` headers now fail closed with `401 Unauthorized` on non-public-auth `/api/v1/*` routes instead of falling back to anonymous access.
+- Strict HTTP request framing rejects duplicate/conflicting `Content-Length` and `CL+TE` (`400`) and unsupported `Transfer-Encoding` (`501`), adds short header-read timeouts, and emits hardened security headers on `/admin`, JSON APIs, `/mcp`, and non-media `/media/*` downloads.
+- Added per-IP rate limiting (`10 req/60s` returning `429`) and open-redirect sanitization on `POST /api/v1/forms/submit`.
+- Role changes, user deletions, and password changes immediately revoke affected sessions, with an hourly expired-session sweep.
+- First-run production setup opens **Create Super Admin Account** directly; `noindex` entries are excluded from `/sitemap.xml` and `/llms.txt`; hero-free `Standard`/`Landing` pages emit a single semantic `<h1>`; inline unsafe Markdown image URLs are stripped; entry slug/SEO field bounds enforced.
+
+## [1.2.1] - 2026-12-30
+
+### Fixed
+- `POST /api/v1/entries` auto-fills server-managed `id`, `published_at`, `updated_at`, and `canonical_path` fields when omitted.
+- Updated `SECURITY.md` supported version table for `1.2.x`.
+
+## [1.2.0] - 2026-12-30
+
+### Added
+- Pure-Rust local access log tailer (`ZEEML_CMS_ACCESS_LOG`) with cursor persistence and `logrotate` recovery.
+- Guided **Connect Live Server** wizard with least-privilege `seo:ingest` tokens, Cloudflare Worker forwarder, and Next.js/Express snippets.
+- Daily official IPv4/IPv6 crawler CIDR allowlist sync and `get_crawler_pulse` MCP tool.
+
+## [1.1.0] - 2026-12-28
+
+### Added
+- Built-in Model Context Protocol server (`POST /mcp` Streamable HTTP and `zeeml-cms mcp` stdio bridge) with scoped API keys, audit logging, and automatic revision snapshots.
+
+## [1.0.0] - 2026-12-24
+
+### Added
+- 6 built-in layout archetypes (`standard`, `editorial`, `docs-toc`, `brief`, `feature`, `landing`), custom reusable `PageTemplate`s, and Site Health structural monotony advisories.
+- Optional fail-open sidecar proxies for Grammar Check, 4-mode Rewrite, Originality Check, and Text-to-Speech narration.

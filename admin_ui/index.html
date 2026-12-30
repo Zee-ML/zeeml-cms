@@ -33,6 +33,7 @@
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="content">All Pages</button>
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="editor">Page Editor</button>
               <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="schemas">Custom Data Types</button>
+              <button type="button" class="zcms-nav-subitem zcms-tab" data-tab="migrate">Migrate Site</button>
             </div>
           </div>
 
@@ -140,6 +141,9 @@
           <p class="zcms-muted">1. Create your Admin Account in <strong>Settings → Team, Access &amp; Email</strong>.<br>2. For server deployments, set <code>ZEEML_CMS_ENV=production</code> so public writes always require a signed-in admin or API key.</p>
           <h3>Shortcuts &amp; Backups</h3>
           <p class="zcms-muted">Press <strong>Ctrl+S</strong> (or <strong>Cmd+S</strong>) inside the Page Editor to save instantly. Click <strong>Backup</strong> in the bottom-left sidebar anytime to download a complete copy of your site.</p>
+          <h3>Static Export (Shared Hosting / FTP / Pages)</h3>
+          <p class="zcms-muted">Host on Hostinger, cPanel, Cloudflare Pages, or Netlify without running a persistent server:</p>
+          <pre class="zcms-code" style="font-size:.82rem;padding:.65rem;overflow-x:auto">zeeml-cms export --out ./dist --site-url https://yoursite.com --trailing-slash</pre>
         </div>
       </dialog>
 
@@ -375,6 +379,7 @@
                 <option value="video_embed">Video (MP4 / YouTube / Vimeo)</option>
                 <option value="image_gallery">Image Gallery</option>
                 <option value="file_download">File / PDF Download Card</option>
+                <option value="contact_form">Contact / Lead Form</option>
                 <option value="cta_banner">Call-to-Action Banner</option>
                 <option value="audio_embed">Audio Player</option>
               </select>
@@ -387,7 +392,7 @@
           <details class="zcms-drawer">
             <summary>Search &amp; Social Preview (SEO)</summary>
             <div class="zcms-drawer-body zcms-meta-grid">
-              <label class="zcms-span-3">Search Summary (110–160 chars) <textarea id="f-desc" rows="2"></textarea></label>
+              <label class="zcms-span-3">Search Summary (110–160 chars) <textarea id="f-desc" aria-label="Search Summary (SEO description)" rows="2"></textarea></label>
               <label>Search Visibility
                 <select id="f-robots">
                   <option value="">Show in Google (Default)</option>
@@ -402,6 +407,7 @@
               <label>Pick from Media Library <select id="f-og-picker"><option value="">Select image...</option></select></label>
               <label>Share Image Description <input id="f-og-alt" type="text" placeholder="Describe this image for social cards"></label>
               <label class="zcms-span-3">Short Card Summary <input id="f-excerpt" type="text" placeholder="Optional 1-sentence summary shown in post lists..."></label>
+              <label class="zcms-span-3">Extra Schema JSON-LD (Optional @graph node or array, max 16 KB) <textarea id="f-extra-json-ld" aria-label="Extra Schema JSON-LD" rows="3" placeholder='{"@type":"Service","name":"Web Development"}'></textarea></label>
             </div>
           </details>
 
@@ -552,7 +558,14 @@
           <label>Pick Icon <select id="l-favicon-picker" aria-label="Pick favicon from media library"><option value="">Select image...</option></select></label>
           <label>Google Search Console Code <input id="l-verify" type="text" placeholder="Optional verification code"></label>
           <label>Footer Copyright Text <input id="l-footer-text" type="text"></label>
-          <label class="zcms-span-3">Custom Styling (Advanced CSS) <textarea id="l-custom-css" rows="3" placeholder=".zcms-hero { padding-top: 2.5rem; }"></textarea></label>
+          <label class="zcms-span-3">Custom Styling (Advanced CSS, up to 64 KB) <textarea id="l-custom-css" rows="3" placeholder=".zcms-hero { padding-top: 2.5rem; }"></textarea></label>
+          <div class="zcms-span-3" style="display:grid;gap:.35rem">
+            <div class="zcms-row-between">
+              <label for="l-custom-robots">Custom robots.txt (AI Crawler &amp; Bot Rules, up to 16 KB)</label>
+              <button type="button" id="l-robots-ai-preset-btn" class="zcms-btn zcms-btn-ghost">Insert AI Crawler Preset</button>
+            </div>
+            <textarea id="l-custom-robots" aria-label="Custom robots.txt" rows="4" placeholder="Leave blank to use the default robots.txt pointing to /sitemap.xml"></textarea>
+          </div>
         </div>
         <div class="zcms-two-col">
           <div class="zcms-card">
@@ -1457,6 +1470,229 @@
             <button type="button" id="zcms-copy-mcp-snippet" class="zcms-btn">Copy MCP Config</button>
           </div>
           <pre id="zcms-mcp-snippets" class="zcms-code-box"></pre>
+        </div>
+      </section>
+
+      <!-- SECTION: MIGRATE SITE (PAGES & CONTENT) -->
+      <section id="tab-migrate" class="zcms-view zcms-container">
+        <div class="zcms-row-between" style="margin-bottom:.75rem;align-items:flex-start">
+          <div>
+            <h2 style="margin:0">Migrate Site</h2>
+            <p class="zcms-muted" style="margin:.25rem 0 0">Move posts, pages, SEO metadata, media, and automatic 301 redirects from another CMS. Every import runs a zero-write dry-run preview first and saves an automatic rollback snapshot.</p>
+          </div>
+          <button type="button" id="mig-toggle-cli-btn" class="zcms-btn zcms-btn-ghost">CLI Command ▾</button>
+        </div>
+
+        <div id="mig-cli-box" class="zcms-card is-hidden" style="margin-bottom:.85rem">
+          <div class="zcms-row-between">
+            <strong style="font-size:13px">Large Exports (32 MB+): Use the Built-In CLI</strong>
+            <button type="button" id="mig-copy-cli-btn" class="zcms-btn">Copy</button>
+          </div>
+          <pre id="mig-cli-snippet" class="zcms-code-box" style="margin:.45rem 0 0">zeeml-cms migrate --from wordpress --input export.xml --dry-run</pre>
+        </div>
+
+        <!-- 4-Step Progress Indicator -->
+        <div id="mig-steps" class="zcms-mig-steps" aria-label="Migration Progress">
+          <div class="zcms-mig-step is-active" data-step="1"><span>1</span> Source</div>
+          <div class="zcms-mig-step" data-step="2"><span>2</span> Configure</div>
+          <div class="zcms-mig-step" data-step="3"><span>3</span> Dry-Run Preview</div>
+          <div class="zcms-mig-step" data-step="4"><span>4</span> Commit &amp; Rollback</div>
+        </div>
+
+        <!-- STEP 1: SOURCE PICKER -->
+        <div class="zcms-card" id="mig-source-card">
+          <h3 style="margin:0 0 .65rem">Step 1: Choose Your Current CMS or Format</h3>
+          <div class="zcms-mig-source-grid">
+            <button type="button" class="zcms-mig-source-card is-selected" data-mig-source="wordpress_wxr">
+              <strong>WordPress / Squarespace Export (.xml)</strong>
+              <span>Upload WXR <code>.xml</code> export with Yoast, Rank Math, AIOSEO, media &amp; 301 redirects</span>
+            </button>
+            <button type="button" class="zcms-mig-source-card" data-mig-source="wordpress_api">
+              <strong>WordPress Live REST API</strong>
+              <span>Pull directly from <code>/wp-json/wp/v2/*</code> with no export file needed</span>
+            </button>
+            <button type="button" class="zcms-mig-source-card" data-mig-source="ghost_json">
+              <strong>Ghost Export (JSON)</strong>
+              <span>Supports Ghost v2–v5 Labs JSON, HTML, Lexical &amp; Mobiledoc bodies</span>
+            </button>
+            <button type="button" class="zcms-mig-source-card" data-mig-source="markdown">
+              <strong>Markdown / Static Sites</strong>
+              <span>Hugo, Astro, Jekyll, Eleventy, MDX &amp; Obsidian (YAML/TOML + aliases)</span>
+            </button>
+            <button type="button" class="zcms-mig-source-card" data-mig-source="csv_json">
+              <strong>Webflow / Notion / Strapi</strong>
+              <span>Upload <code>.csv</code> or <code>.json</code> with auto-detected interactive column mapper</span>
+            </button>
+            <button type="button" class="zcms-mig-source-card" data-mig-source="sitemap">
+              <strong>Sitemap.xml / URL List</strong>
+              <span>Crawl nested <code>sitemap.xml</code> or URLs, keeping clean <code>&lt;main&gt;</code> copy</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- STEP 2: INPUT, MAPPER & OPTIONS -->
+        <div class="zcms-card" id="mig-config-card" style="margin-top:1rem">
+          <h3 style="margin:0 0 .65rem">Step 2: Provide Content &amp; Options</h3>
+
+          <div id="mig-url-group" class="zcms-meta-grid is-hidden" style="margin-bottom:.75rem">
+            <label class="zcms-span-2">
+              <span id="mig-url-label">WordPress Site URL</span>
+              <input id="mig-site-url" type="url" placeholder="https://oldsite.com">
+            </label>
+            <label>
+              Max Pages (1–500)
+              <input id="mig-max-pages" type="number" min="1" max="500" value="50">
+            </label>
+            <label id="mig-path-filter-wrap" class="zcms-span-2 is-hidden">
+              Path Prefix Filter (optional)
+              <input id="mig-path-filter" type="text" placeholder="/blog/">
+            </label>
+            <label class="zcms-mig-check-row" id="mig-include-pages-wrap">
+              <input id="mig-include-pages" type="checkbox" checked> <span>Include WordPress Pages</span>
+            </label>
+          </div>
+
+          <div id="mig-file-group" style="margin-bottom:.75rem">
+            <div class="zcms-row-between" style="margin-bottom:.4rem">
+              <label for="mig-file-input" style="font-size:13px;font-weight:600" id="mig-file-label">Upload WordPress WXR Export (.xml)</label>
+              <span id="mig-file-meta" class="zcms-badge zcms-badge-subtle is-hidden">No file loaded</span>
+            </div>
+            <input id="mig-file-input" type="file" accept=".xml,text/xml,application/xml" style="margin-bottom:.55rem">
+            <label class="zcms-mig-textarea-field">
+              <span id="mig-raw-label">Or paste XML / export content directly</span>
+              <textarea id="mig-raw-input" rows="7" placeholder="Paste your WordPress WXR XML, Ghost JSON, Markdown, CSV/JSON, or sitemap XML / URL list here..."></textarea>
+            </label>
+          </div>
+
+          <!-- Interactive CSV/JSON Column Mapper -->
+          <div id="mig-mapper-box" class="is-hidden" style="margin-bottom:.85rem;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:var(--surface)">
+            <div class="zcms-row-between" style="margin-bottom:.5rem">
+              <strong style="font-size:13px">CSV / JSON Column Mapper</strong>
+              <label style="display:flex;align-items:center;gap:.4rem;font-size:12px">
+                Format
+                <select id="mig-csv-format" style="width:auto">
+                  <option value="auto">Auto-detect</option>
+                  <option value="csv">CSV</option>
+                  <option value="json">JSON</option>
+                </select>
+              </label>
+            </div>
+            <div class="zcms-mig-mapper-grid">
+              <label>Title <select id="mig-map-title" data-map-key="title"></select></label>
+              <label>Slug <select id="mig-map-slug" data-map-key="slug"></select></label>
+              <label>Body <select id="mig-map-body" data-map-key="body"></select></label>
+              <label>Description <select id="mig-map-description" data-map-key="description"></select></label>
+              <label>Status <select id="mig-map-status" data-map-key="status"></select></label>
+              <label>Published At <select id="mig-map-published_at" data-map-key="published_at"></select></label>
+              <label>Tags <select id="mig-map-tags" data-map-key="tags"></select></label>
+              <label>Author <select id="mig-map-author" data-map-key="author"></select></label>
+              <label>Featured Image <select id="mig-map-og_image" data-map-key="og_image"></select></label>
+              <label>Old URL (301) <select id="mig-map-old_url" data-map-key="old_url"></select></label>
+              <label>Body Format
+                <select id="mig-map-body_format" data-map-key="body_format">
+                  <option value="auto">Auto (HTML / Markdown)</option>
+                  <option value="html">HTML</option>
+                  <option value="markdown">Markdown</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="zcms-meta-grid">
+            <label>Target Collection <input id="mig-collection" type="text" value="posts" placeholder="posts"></label>
+            <label>Slug Prefix (optional) <input id="mig-prefix" type="text" placeholder="/blog"></label>
+            <label>Import Status
+              <select id="mig-status-policy">
+                <option value="draft">Import as Draft (Recommended)</option>
+                <option value="preserve">Preserve Source Status</option>
+              </select>
+            </label>
+            <label>Existing Slug Conflicts
+              <select id="mig-conflict-policy">
+                <option value="skip">Skip Existing Slugs</option>
+                <option value="suffix">Rename with -2 Suffix</option>
+                <option value="overwrite">Overwrite Existing</option>
+              </select>
+            </label>
+            <label class="zcms-span-2 zcms-mig-check-row">
+              <input id="mig-gen-redirects" type="checkbox" checked> <span>Auto-create 301 redirects for changed URLs (preserves SEO equity)</span>
+            </label>
+            <label class="zcms-span-2 zcms-mig-check-row">
+              <input id="mig-download-media" type="checkbox"> <span>Download &amp; self-host external images into Media Library (SSRF-safe, up to 5 MB each)</span>
+            </label>
+          </div>
+
+          <div id="mig-alert" class="zcms-issue is-hidden" style="margin-top:.75rem"></div>
+
+          <div class="zcms-btn-group" style="margin-top:.85rem">
+            <button type="button" id="mig-preview-btn" class="zcms-btn zcms-btn-primary">Run Dry-Run Preview — Zero Changes</button>
+          </div>
+        </div>
+
+        <!-- STEP 3: DRY-RUN PREVIEW -->
+        <div id="mig-preview-card" class="zcms-card is-hidden" style="margin-top:1rem">
+          <div class="zcms-row-between" style="margin-bottom:.65rem">
+            <div>
+              <h3 style="margin:0">Step 3: Dry-Run Preview &amp; SEO Audit</h3>
+              <p class="zcms-muted" style="margin:.2rem 0 0;font-size:12px">Nothing has been written to your database yet. Review conflicts, redirects, and projected SEO scores before committing.</p>
+            </div>
+            <span class="zcms-badge zcms-badge-subtle">Zero Writes</span>
+          </div>
+
+          <div id="mig-preview-kpis" class="zcms-mig-kpis"></div>
+          <div id="mig-preview-warnings" style="display:grid;gap:.4rem;margin:.75rem 0"></div>
+
+          <div class="zcms-row-between" style="margin:.75rem 0 .45rem">
+            <strong style="font-size:13px">Entries to Migrate</strong>
+            <div id="mig-action-filters" class="zcms-btn-group">
+              <button type="button" class="zcms-btn is-active" data-mig-filter="all">All</button>
+              <button type="button" class="zcms-btn" data-mig-filter="create">Create</button>
+              <button type="button" class="zcms-btn" data-mig-filter="rename">Rename</button>
+              <button type="button" class="zcms-btn" data-mig-filter="overwrite">Overwrite</button>
+              <button type="button" class="zcms-btn" data-mig-filter="skip">Skip</button>
+            </div>
+          </div>
+          <div style="overflow-x:auto">
+            <table class="zcms-admin-table">
+              <thead><tr><th>Action</th><th>Target Slug</th><th>Title</th><th>Collection</th><th>Status</th><th>Blocks</th><th>SEO</th><th>Notes</th></tr></thead>
+              <tbody id="mig-preview-entries-body"></tbody>
+            </table>
+          </div>
+
+          <div id="mig-preview-redirects-wrap" style="margin-top:.9rem">
+            <strong style="font-size:13px;display:block;margin-bottom:.4rem">Auto-301 Redirect Plan</strong>
+            <div style="overflow-x:auto">
+              <table class="zcms-admin-table">
+                <thead><tr><th>Old Path</th><th>New Target Slug</th><th>Code</th></tr></thead>
+                <tbody id="mig-preview-redirects-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="zcms-btn-group" style="margin-top:1rem">
+            <button type="button" id="mig-commit-btn" class="zcms-btn zcms-btn-primary">Commit Migration (Creates Rollback Snapshot)</button>
+            <button type="button" id="mig-back-btn" class="zcms-btn">Edit Options</button>
+          </div>
+        </div>
+
+        <!-- STEP 4: COMMIT SUMMARY & ROLLBACK -->
+        <div id="mig-commit-card" class="zcms-card is-hidden" style="margin-top:1rem">
+          <div class="zcms-row-between" style="margin-bottom:.65rem">
+            <div>
+              <h3 style="margin:0">Step 4: Migration Complete</h3>
+              <p id="mig-commit-subtitle" class="zcms-muted" style="margin:.2rem 0 0;font-size:13px"></p>
+            </div>
+            <span id="mig-commit-badge" class="zcms-badge zcms-badge-ok">Snapshot Saved</span>
+          </div>
+          <div id="mig-commit-summary" class="zcms-mig-kpis"></div>
+          <div id="mig-commit-warnings" style="display:grid;gap:.4rem;margin:.75rem 0"></div>
+          <div class="zcms-btn-group" style="margin-top:1rem;flex-wrap:wrap">
+            <button type="button" class="zcms-btn zcms-btn-primary" data-mig-jump="content">View Imported Pages</button>
+            <button type="button" class="zcms-btn" data-mig-jump="redirects">Review URL Redirects</button>
+            <button type="button" class="zcms-btn" data-mig-jump="site-health">Check Site Health</button>
+            <button type="button" id="mig-rollback-btn" class="zcms-btn zcms-btn-danger">Rollback This Migration</button>
+            <button type="button" id="mig-reset-btn" class="zcms-btn zcms-btn-ghost">Start Another Migration</button>
+          </div>
         </div>
       </section>
     </div>

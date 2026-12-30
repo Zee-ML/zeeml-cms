@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const BOT_RANGES_META_KEY: &str = "bot_ip_ranges_v1";
 const MAX_FEED_BYTES: usize = 512 * 1024;
@@ -282,12 +281,7 @@ fn is_v6_unique_local_or_link(v6: Ipv6Addr) -> bool {
     (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
 }
 
-fn now_epoch_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+use crate::http_client::now_epoch_sec;
 
 /// Verifies whether `raw_ip` matches known built-in or synced official IPv4/IPv6 CIDR blocks for `bot_family`.
 /// Returns `(verified, spoof_suspected)`.
@@ -474,17 +468,6 @@ pub fn build_crawl_event_rich(
         ttfb_ms,
         cache_status: clean_cache,
     })
-}
-
-#[allow(dead_code)]
-pub fn build_crawl_event(
-    raw_ip: &str,
-    user_agent: &str,
-    path: &str,
-    status: u16,
-    source: &str,
-) -> Option<CrawlEvent> {
-    build_crawl_event_rich(raw_ip, user_agent, path, status, source, "GET", 0, 0, "", None)
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -738,14 +721,6 @@ pub fn parse_access_logs_with_source(raw_logs: &str, source: &str) -> Vec<CrawlE
 
 pub fn parse_access_logs(raw_logs: &str) -> Vec<CrawlEvent> {
     parse_access_logs_with_source(raw_logs, "log_import")
-}
-
-#[allow(dead_code)]
-pub fn build_crawler_pulse(
-    events: &[CrawlEvent],
-    published_slugs: &[String],
-) -> CrawlerPulseSummary {
-    build_crawler_pulse_with_diagnostics(events, published_slugs, CrawlerDiagnostics::default())
 }
 
 pub fn build_crawler_pulse_with_diagnostics(
@@ -1030,7 +1005,11 @@ mod tests {
         assert_eq!(events[3].ttfb_ms, 120);
         assert_eq!(events[0].ip_prefix, "66.249.66.0/24");
 
-        let pulse = build_crawler_pulse(&events, &["/".to_string(), "/unvisited".to_string()]);
+        let pulse = build_crawler_pulse_with_diagnostics(
+            &events,
+            &["/".to_string(), "/unvisited".to_string()],
+            CrawlerDiagnostics::default(),
+        );
         assert_eq!(pulse.total_crawler_hits, 4);
         assert_eq!(pulse.verified_hits, 3);
         assert_eq!(pulse.spoof_suspected_hits, 1);

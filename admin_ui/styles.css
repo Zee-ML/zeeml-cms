@@ -254,7 +254,6 @@ body {
 }
 .zcms-modal::backdrop { background: rgba(15, 23, 42, 0.45); }
 .zcms-modal-body { display: grid; gap: 0.6rem; }
-.zcms-tabs { display: flex; gap: 0.35rem; flex-wrap: wrap; }
 .zcms-tab, .zcms-subtab {
   border: 1px solid transparent;
   background: transparent;
@@ -769,4 +768,170 @@ label, input, textarea, select, .zcms-card, .zcms-block-card { min-width: 0; max
 }
 @media (max-width: 520px) {
   #zcms-pulse-kpis { grid-template-columns: 1fr; }
+}
+
+/* Migrate Site 4-Step Wizard */
+.zcms-mig-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+.zcms-mig-step {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.zcms-mig-step span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--border);
+  color: var(--text);
+  font-size: 0.75rem;
+  flex-shrink: 0;
+}
+.zcms-mig-step.is-active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.zcms-mig-step.is-active span {
+  background: var(--accent);
+  color: #fff;
+}
+.zcms-mig-step.is-done {
+  border-color: #16a34a;
+  color: #166534;
+}
+.zcms-mig-step.is-done span {
+  background: #16a34a;
+  color: #fff;
+}
+.zcms-mig-source-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+.zcms-mig-source-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 0.28rem;
+  padding: 0.78rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.zcms-mig-source-card strong { font-size: 0.88rem; }
+.zcms-mig-source-card span { font-size: 0.78rem; color: var(--muted); line-height: 1.35; }
+.zcms-mig-source-card:hover { border-color: var(--accent); }
+.zcms-mig-source-card.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(30, 58, 138, 0.15);
+}
+.zcms-mig-kpis {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+.zcms-mig-kpi {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.zcms-mig-kpi span { font-size: 0.75rem; color: var(--muted); }
+.zcms-mig-kpi strong { font-size: 1.15rem; color: var(--text); }
+.zcms-mig-mapper-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+.zcms-mig-mapper-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.zcms-mig-action-pill {
+  display: inline-block;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.zcms-mig-action-pill.is-create { background: #dcfce7; color: #166534; }
+.zcms-mig-action-pill.is-rename { background: #dbeafe; color: #1e40af; }
+.zcms-mig-action-pill.is-overwrite { background: #fef3c7; color: #92400e; }
+.zcms-mig-action-pill.is-skip { background: #f1f5f9; color: #475569; }
+#tab-migrate { min-width: 0; max-width: 100%; overflow-x: hidden; }
+#tab-migrate .zcms-card,
+#tab-migrate .zcms-mig-step,
+#tab-migrate .zcms-mig-source-card { min-width: 0; max-width: 100%; box-sizing: border-box; }
+#tab-migrate .zcms-mig-textarea-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.35rem;
+  font-size: 13px;
+  font-weight: 600;
+  width: 100%;
+}
+#tab-migrate #mig-raw-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+#tab-migrate .zcms-mig-check-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.5rem;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+#tab-migrate .zcms-mig-check-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  margin: 0;
+}
+@media (max-width: 960px) {
+  .zcms-mig-source-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .zcms-mig-mapper-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .zcms-mig-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  #tab-migrate { padding-left: 0.75rem; padding-right: 0.75rem; }
+  .zcms-mig-steps,
+  .zcms-mig-source-grid,
+  .zcms-mig-mapper-grid,
+  .zcms-mig-kpis { grid-template-columns: minmax(0, 1fr); }
+  #mig-action-filters { flex-wrap: wrap; }
 }

@@ -1,10 +1,8 @@
 use crate::guardrails::is_ssrf_safe_ip;
+use crate::http_client::connect_tls;
 use crate::storage::SmtpConfig;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SMTP_TIMEOUT_SECS: u64 = 6;
@@ -58,6 +56,9 @@ fn send_cmd<S: Read + Write>(
     cmd: &str,
     expected_prefix: u16,
 ) -> Result<String, String> {
+    if cmd.contains('\r') || cmd.contains('\n') {
+        return Err("SMTP command rejected: contains forbidden CRLF".to_string());
+    }
     stream
         .write_all(cmd.as_bytes())
         .and_then(|_| stream.write_all(b"\r\n"))
@@ -69,6 +70,39 @@ fn send_cmd<S: Read + Write>(
         return Err(format!("SMTP {code}: {msg}"));
     }
     Ok(msg)
+}
+
+fn send_data_payload<S: Read + Write>(
+    stream: &mut S,
+    payload: &str,
+    expected_prefix: u16,
+) -> Result<String, String> {
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.write_all(b"\r\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("SMTP write error: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let (code, msg) = read_smtp_reply(&mut reader)?;
+    if code / 100 != expected_prefix {
+        return Err(format!("SMTP {code}: {msg}"));
+    }
+    Ok(msg)
+}
+
+fn dot_stuff_smtp_body(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .split('\n')
+        .map(|line| {
+            if line.starts_with('.') {
+                format!(".{line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("\r\n")
 }
 
 fn sanitize_header_val(s: &str) -> String {
@@ -120,9 +154,9 @@ fn run_smtp_session<S: Read + Write>(
     let msg_data = format!(
         "From: {from_hdr}\r\nTo: {to_clean}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.",
         sanitize_header_val(subject),
-        body_text.replace("\r\n.", "\r\n..")
+        dot_stuff_smtp_body(body_text)
     );
-    let _ = send_cmd(stream, &msg_data, 2)?;
+    let _ = send_data_payload(stream, &msg_data, 2)?;
     let _ = send_cmd(stream, "QUIT", 2);
     Ok(banner)
 }
@@ -167,18 +201,7 @@ pub fn send_smtp_email(
     let _ = tcp.set_write_timeout(Some(timeout));
 
     let banner = if cfg.use_tls && cfg.port == 465 {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS config error: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("Invalid TLS server name: {host}"))?;
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
-            .map_err(|e| format!("TLS init error: {e}"))?;
-        let mut tls = StreamOwned::new(conn, tcp);
+        let mut tls = connect_tls(tcp, host)?;
         run_smtp_session(&mut tls, cfg, to_email, subject, body_text, false)?
     } else if cfg.use_tls {
         {
@@ -190,18 +213,8 @@ pub fn send_smtp_email(
         }
         let _ = send_cmd(&mut tcp, "EHLO zeeml-cms.local", 2)?;
         let _ = send_cmd(&mut tcp, "STARTTLS", 2)?;
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS config error: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("Invalid TLS server name: {host}"))?;
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
+        let mut tls = connect_tls(tcp, host)
             .map_err(|e| format!("STARTTLS handshake error: {e}"))?;
-        let mut tls = StreamOwned::new(conn, tcp);
         run_smtp_session(&mut tls, cfg, to_email, subject, body_text, true)?
     } else {
         run_smtp_session(&mut tcp, cfg, to_email, subject, body_text, false)?
@@ -270,5 +283,12 @@ mod tests {
         let received = server.join().unwrap();
         assert!(received.contains("Subject: Test Subject"));
         assert!(received.contains("Hello P3!"));
+    }
+
+    #[test]
+    fn smtp_dot_stuffing_escapes_leading_bare_lf_and_crlf_dots() {
+        let raw = ".first\n.second\r\n.third\r.fourth\nplain";
+        let stuffed = dot_stuff_smtp_body(raw);
+        assert_eq!(stuffed, "..first\r\n..second\r\n..third\r\n..fourth\r\nplain");
     }
 }

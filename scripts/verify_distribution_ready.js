@@ -23,7 +23,9 @@ const DEV_PLACEHOLDER_PUBKEY =
 const UPDATE_URL =
   process.env.ZEEML_CMS_UPDATE_URL || 'https://releases.zeeml.com/cms/releases.json';
 const OFFLINE_MODE = process.argv.includes('--offline');
-const MAX_BINARY_BYTES = 20 * 1024 * 1024; // 20 MB guardrail
+const BIN_FLAG_IDX = process.argv.indexOf('--bin');
+const CUSTOM_BIN_PATH = BIN_FLAG_IDX !== -1 ? process.argv[BIN_FLAG_IDX + 1] : null;
+const MAX_BINARY_BYTES = 5 * 1024 * 1024; // 5 MiB (< 5 MB release budget guardrail)
 
 const results = [];
 
@@ -93,10 +95,12 @@ async function main() {
   }
 
   // ---- G7b: Release Binary Size & Hygiene ----
-  const binCandidates = [
-    path.join(CMS_DIR, 'target', 'release', 'zeeml-cms.exe'),
-    path.join(CMS_DIR, 'target', 'release', 'zeeml-cms'),
-  ];
+  const binCandidates = CUSTOM_BIN_PATH
+    ? [path.resolve(CUSTOM_BIN_PATH)]
+    : [
+        path.join(CMS_DIR, 'target', 'release', 'zeeml-cms.exe'),
+        path.join(CMS_DIR, 'target', 'release', 'zeeml-cms'),
+      ];
   const binPath = binCandidates.find((p) => fs.existsSync(p));
   if (!binPath) {
     record('G7', 'Release Binary Hygiene', 'FAIL', 'Release binary not found. Run `cargo build --release --bin zeeml-cms`.');
@@ -106,11 +110,11 @@ async function main() {
     const forbidden = ['ewith.me', 'eWith.me', 'STRAPI_API_TOKEN', 'D:\\zeeml\\'];
     const leaked = forbidden.filter((tok) => buf.includes(Buffer.from(tok, 'utf8')));
     if (buf.length > MAX_BINARY_BYTES) {
-      record('G7', 'Release Binary Hygiene', 'FAIL', `Binary is ${mb} MB (exceeds 20 MB guardrail)`);
+      record('G7', 'Release Binary Hygiene', 'FAIL', `Binary is ${mb} MiB (exceeds 5.00 MiB budget)`);
     } else if (leaked.length > 0) {
       record('G7', 'Release Binary Hygiene', 'FAIL', `Forbidden strings found in binary: ${leaked.join(', ')}`);
     } else {
-      record('G7', 'Release Binary Hygiene', 'PASS', `${path.basename(binPath)} = ${mb} MB (<= 20 MB), 0 forbidden strings`);
+      record('G7', 'Release Binary Hygiene', 'PASS', `${path.basename(binPath)} = ${mb} MiB (<= 5.00 MiB), 0 forbidden strings`);
     }
   }
 

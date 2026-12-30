@@ -22,4 +22,4 @@ subtle = "2"
 ed25519-dalek = { version = "2", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"
-webpki-roots = "0.26"
+webpki-roots = "1"

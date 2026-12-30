@@ -24,15 +24,68 @@ pub fn escape_html(input: &str) -> String {
 }
 
 fn sanitize_custom_css_defense_in_depth(css: &str) -> String {
-    // Strip any case-obfuscated `</` tag-breakout sequences or `@import` lines
-    let mut out = String::with_capacity(css.len());
-    for line in css.lines() {
+    // Strip tag-breakout sequences, @import, legacy dynamic CSS expressions, and external url(...) beacons.
+    let collapsed_check = css.to_ascii_lowercase();
+    let mut cleaned = css.to_string();
+    if collapsed_check.contains("</") {
+        let mut rebuilt = String::with_capacity(cleaned.len());
+        let chars: Vec<char> = cleaned.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '<' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                i += 2;
+                continue;
+            }
+            rebuilt.push(chars[i]);
+            i += 1;
+        }
+        cleaned = rebuilt;
+    }
+    let mut out = String::with_capacity(cleaned.len());
+    for line in cleaned.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("@import") || lower.contains("</style") || lower.contains("<script") {
+        if lower.contains("@import")
+            || lower.contains("</style")
+            || lower.contains("<script")
+            || lower.contains("expression(")
+            || lower.contains("behavior:")
+            || lower.contains("-moz-binding")
+        {
             continue;
         }
-        out.push_str(line);
+        out.push_str(&sanitize_css_urls(line));
         out.push('\n');
+    }
+    out
+}
+
+fn sanitize_css_urls(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("url(") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut pos = 0usize;
+    while pos < line.len() {
+        let rest_lower = &lower[pos..];
+        let Some(rel) = rest_lower.find("url(") else {
+            out.push_str(&line[pos..]);
+            break;
+        };
+        let url_start = pos + rel;
+        out.push_str(&line[pos..url_start]);
+        let arg_start = url_start + 4;
+        let Some(close_rel) = line[arg_start..].find(')') else {
+            break;
+        };
+        let arg_raw = line[arg_start..arg_start + close_rel].trim();
+        let unquoted = arg_raw.trim_matches(|c| c == '"' || c == '\'').trim();
+        if unquoted.starts_with("/media/") || unquoted.starts_with("/assets/") {
+            out.push_str(&line[url_start..=arg_start + close_rel]);
+        } else {
+            out.push_str("none");
+        }
+        pos = arg_start + close_rel + 1;
     }
     out
 }
@@ -226,6 +279,9 @@ fn count_entry_words(entry: &ContentEntry) -> usize {
             Block::CtaBanner { heading, body, .. } => {
                 words += heading.split_whitespace().count() + body.split_whitespace().count();
             }
+            Block::ContactForm { heading, description, .. } => {
+                words += heading.split_whitespace().count() + description.split_whitespace().count();
+            }
             _ => {}
         }
     }
@@ -303,6 +359,19 @@ pub fn build_json_ld_with_template(
             "mainEntity": faq_entities
         }));
     }
+    if let Some(ref extra) = entry.seo.extra_json_ld {
+        match extra {
+            Value::Object(_) => graph.push(extra.clone()),
+            Value::Array(arr) => {
+                for node in arr {
+                    if node.is_object() {
+                        graph.push(node.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     json!({
         "@context": "https://schema.org",
@@ -315,6 +384,15 @@ pub fn render_blocks_html(blocks: &[Block]) -> String {
 }
 
 pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentEntry]) -> String {
+    render_blocks_html_for_entry(blocks, all_entries, "/", None)
+}
+
+pub fn render_blocks_html_for_entry(
+    blocks: &[Block],
+    all_entries: &[ContentEntry],
+    current_slug: &str,
+    submitted_form: Option<&str>,
+) -> String {
     let mut html = String::new();
     let mut seen_ids = HashMap::new();
     for block in blocks {
@@ -631,6 +709,83 @@ pub fn render_blocks_html_with_entries(blocks: &[Block], all_entries: &[ContentE
                     ));
                 }
             }
+            Block::ContactForm {
+                form_name,
+                heading,
+                description,
+                submit_label,
+                success_message,
+                action_url,
+                show_name,
+                show_email,
+                show_message,
+                message_placeholder,
+            } => {
+                let raw_name = if form_name.trim().is_empty() { "contact" } else { form_name.trim() };
+                let safe_id: String = raw_name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let safe_id = if safe_id.is_empty() { "contact".to_string() } else { safe_id };
+                let action = action_url
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && is_safe_url(s) && !s.to_ascii_lowercase().starts_with("mailto:"))
+                    .unwrap_or("/api/v1/forms/submit");
+                let safe_slug = if current_slug.starts_with('/') && !current_slug.starts_with("//") {
+                    current_slug
+                } else {
+                    "/"
+                };
+                let btn_label = if submit_label.trim().is_empty() { "Send Message" } else { submit_label.trim() };
+                let desc_html = if description.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("<p>{}</p>", render_inline_markdown(description))
+                };
+                let banner_html = if submitted_form == Some(raw_name) {
+                    let msg = if success_message.trim().is_empty() {
+                        "Thank you! Your message has been received."
+                    } else {
+                        success_message.trim()
+                    };
+                    format!(
+                        "<div class=\"zcms-callout zcms-callout-tip zcms-form-status\" role=\"status\">{}</div>",
+                        escape_html(msg)
+                    )
+                } else {
+                    String::new()
+                };
+                let mut fields_html = String::new();
+                if *show_name {
+                    fields_html.push_str(&format!(
+                        "<div class=\"zcms-form-field\"><label for=\"zcms-name-{safe_id}\">Name</label><input id=\"zcms-name-{safe_id}\" type=\"text\" name=\"name\" required maxlength=\"160\" autocomplete=\"name\"></div>"
+                    ));
+                }
+                if *show_email {
+                    fields_html.push_str(&format!(
+                        "<div class=\"zcms-form-field\"><label for=\"zcms-email-{safe_id}\">Email</label><input id=\"zcms-email-{safe_id}\" type=\"email\" name=\"email\" required maxlength=\"254\" autocomplete=\"email\"></div>"
+                    ));
+                }
+                if *show_message {
+                    let ph_attr = if message_placeholder.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" placeholder=\"{}\"", escape_html(message_placeholder.trim()))
+                    };
+                    fields_html.push_str(&format!(
+                        "<div class=\"zcms-form-field\"><label for=\"zcms-msg-{safe_id}\">Message</label><textarea id=\"zcms-msg-{safe_id}\" name=\"message\" rows=\"4\" required maxlength=\"4000\"{ph_attr}></textarea></div>"
+                    ));
+                }
+                html.push_str(&format!(
+                    "<section class=\"zcms-section zcms-form-section\" id=\"form-{safe_id}\"><h2>{}</h2>{desc_html}{banner_html}<form class=\"zcms-form zcms-card\" method=\"POST\" action=\"{}\"><input type=\"hidden\" name=\"form_name\" value=\"{}\"><input type=\"hidden\" name=\"source_slug\" value=\"{}\"><div class=\"zcms-hp\" aria-hidden=\"true\"><label for=\"zcms-hp-{safe_id}\">Leave empty</label><input id=\"zcms-hp-{safe_id}\" type=\"text\" name=\"_hp\" tabindex=\"-1\" autocomplete=\"off\"></div>{fields_html}<button type=\"submit\" class=\"zcms-btn\">{}</button></form></section>",
+                    escape_html(heading),
+                    escape_html(action),
+                    escape_html(raw_name),
+                    escape_html(safe_slug),
+                    escape_html(btn_label)
+                ));
+            }
         }
     }
     html
@@ -758,13 +913,35 @@ fn parse_html_attrs(input: &str) -> Vec<(String, String)> {
     out
 }
 
+fn find_tag_end_quote_aware(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Validates Tier-2 Custom Theme Shell HTML against a strict tag & attribute allowlist.
 pub fn validate_custom_shell_html(raw: &str) -> Result<(), String> {
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let Some(rel_end) = raw[i + 1..].find('>') else {
+            let Some(rel_end) = find_tag_end_quote_aware(&raw[i + 1..]) else {
                 return Err("Custom HTML shell contains an unclosed '<' tag".to_string());
             };
             let tag_inner = raw[i + 1..i + 1 + rel_end].trim();
@@ -811,7 +988,7 @@ pub fn sanitize_custom_shell_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let Some(rel_end) = raw[i + 1..].find('>') else {
+            let Some(rel_end) = find_tag_end_quote_aware(&raw[i + 1..]) else {
                 out.push_str("&lt;");
                 i += 1;
                 continue;
@@ -874,7 +1051,7 @@ pub fn sanitize_custom_shell_html(raw: &str) -> String {
             }
         } else {
             let next_lt = raw[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-            out.push_str(&raw[i..next_lt]);
+            out.push_str(&escape_html(&raw[i..next_lt]));
             i = next_lt;
         }
     }
@@ -1011,6 +1188,33 @@ pub fn render_document_html_with_template(
     shell: &CustomThemeShell,
     page_tpl: &PageTemplate,
 ) -> String {
+    render_document_html_with_template_and_state(
+        site_url,
+        site_name,
+        entry,
+        theme,
+        layout,
+        integrations,
+        all_entries,
+        shell,
+        page_tpl,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_document_html_with_template_and_state(
+    site_url: &str,
+    site_name: &str,
+    entry: &ContentEntry,
+    theme: &ThemeTokens,
+    layout: &SiteLayout,
+    integrations: &SiteIntegrations,
+    all_entries: &[ContentEntry],
+    shell: &CustomThemeShell,
+    page_tpl: &PageTemplate,
+    submitted_form: Option<&str>,
+) -> String {
     let base = site_url.trim_end_matches('/');
     let canonical = format!("{}{}", base, entry.seo.canonical_path);
     let robots = entry.seo.robots.as_deref().unwrap_or("index, follow");
@@ -1037,7 +1241,8 @@ pub fn render_document_html_with_template(
     let theme_css = compile_theme_css(&eff_theme);
 
     let has_hero = entry.blocks.iter().any(|b| matches!(b, Block::Hero { .. }));
-    let raw_blocks_html = render_blocks_html_with_entries(&entry.blocks, all_entries);
+    let raw_blocks_html =
+        render_blocks_html_for_entry(&entry.blocks, all_entries, &entry.slug, submitted_form);
 
     let pub_date = entry.published_at.split('T').next().unwrap_or(&entry.published_at);
     let word_count = count_entry_words(entry);
@@ -1116,7 +1321,16 @@ pub fn render_document_html_with_template(
         LayoutArchetype::Editorial | LayoutArchetype::Brief | LayoutArchetype::Feature => {
             format!("<article class=\"zcms-article-body\">{implicit_header}{raw_blocks_html}</article>")
         }
-        LayoutArchetype::Standard | LayoutArchetype::Landing => raw_blocks_html,
+        LayoutArchetype::Standard | LayoutArchetype::Landing => {
+            if !has_hero && !raw_blocks_html.contains("<h1") && !entry.seo.title.trim().is_empty() {
+                format!(
+                    "<header class=\"zcms-doc-header zcms-doc-header-standard\"><h1>{}</h1></header>{raw_blocks_html}",
+                    escape_html(&entry.seo.title)
+                )
+            } else {
+                raw_blocks_html
+            }
+        }
     };
 
     let default_header = render_site_header(layout);
@@ -1239,7 +1453,7 @@ pub fn render_document_html_with_template(
     let body_cls = format!("zcms-arch-{} zcms-tpl-{safe_tpl_cls}", page_tpl.archetype.as_str());
 
     format!(
-        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<meta name=\"robots\" content=\"{}\">\n<link rel=\"canonical\" href=\"{}\">\n<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n<meta property=\"og:url\" content=\"{}\">\n{}<script type=\"application/ld+json\">{}</script>\n<style>\n{}*{{box-sizing:border-box}}body{{margin:0;background:var(--zcms-bg);color:var(--zcms-text);font-family:var(--zcms-font-sans);font-size:var(--zcms-base-size,16px);line-height:1.68}}img,video{{max-width:100%;height:auto}}a{{color:var(--zcms-accent)}}.zcms-site-header,.zcms-site-footer{{background:var(--zcms-card);border-bottom:1px solid var(--zcms-border)}}.zcms-site-footer{{border-bottom:none;border-top:1px solid var(--zcms-border);margin-top:3rem}}.zcms-site-header-inner,.zcms-site-footer-inner,main{{max-width:var(--zcms-max-w);margin:0 auto;padding:1rem 1.25rem}}.zcms-site-header-inner,.zcms-site-footer-inner{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-header-centered .zcms-site-header-inner{{flex-direction:column;text-align:center}}.zcms-site-brand{{display:inline-flex;align-items:center;gap:.5rem;font-weight:700;text-decoration:none;color:var(--zcms-text)}}.zcms-site-nav{{display:flex;gap:1rem;flex-wrap:wrap}}.zcms-site-nav a{{text-decoration:none;color:var(--zcms-muted);font-weight:600}}main{{padding:var(--zcms-sec-pad,2.25rem) 1.25rem}}.zcms-section{{margin-bottom:var(--zcms-sec-pad,2.25rem)}}h1,h2,h3{{font-family:var(--zcms-font-heading);font-weight:var(--zcms-h-weight,700);line-height:1.25;scroll-margin-top:1.5rem}}.zcms-doc-header{{margin-bottom:2rem;padding-bottom:1.25rem;border-bottom:1px solid var(--zcms-border)}}.zcms-doc-header h1{{margin:.4rem 0 .6rem;font-size:clamp(1.75rem,3.2vw,2.35rem)}}.zcms-doc-header-brief{{padding-bottom:.85rem;margin-bottom:1.35rem}}.zcms-doc-header-brief h1{{font-size:clamp(1.5rem,2.4vw,1.95rem)}}.zcms-doc-meta{{font-size:.9rem;color:var(--zcms-muted);margin-bottom:.65rem}}.zcms-doc-lead{{font-size:1.1rem;color:var(--zcms-muted);margin:0}}.zcms-docs-layout{{display:grid;grid-template-columns:220px minmax(0,1fr);gap:2.25rem;align-items:start}}.zcms-toc{{position:sticky;top:1.5rem;font-size:.9rem;border-right:1px solid var(--zcms-border);padding-right:1rem}}.zcms-toc strong{{display:block;font-size:.78rem;text-transform:uppercase;letter-spacing:.05em;color:var(--zcms-muted);margin-bottom:.6rem}}.zcms-toc ul{{list-style:none;padding:0;margin:0;display:grid;gap:.4rem}}.zcms-toc a{{text-decoration:none;color:var(--zcms-muted);font-weight:500}}.zcms-toc a:hover{{color:var(--zcms-accent)}}.zcms-arch-feature .zcms-article-body{{font-size:1.06rem}}.zcms-arch-landing main{{padding-top:1.5rem}}.zcms-hero-center{{text-align:center}}.zcms-hero-split{{display:grid;grid-template-columns:1.2fr 1fr;gap:1.5rem;align-items:center}}.zcms-btn{{display:inline-block;padding:.65rem 1.15rem;text-decoration:none;border-radius:var(--zcms-btn-radius,var(--zcms-radius));font-weight:600}}.zcms-grid,.zcms-gallery{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}}.zcms-cols-2{{grid-template-columns:repeat(2,minmax(0,1fr))}}.zcms-cols-3{{grid-template-columns:repeat(3,minmax(0,1fr))}}.zcms-cols-4{{grid-template-columns:repeat(4,minmax(0,1fr))}}.zcms-card{{background:var(--zcms-card);border-radius:var(--zcms-radius);padding:1.15rem}}.zcms-card-featured{{border:2px solid var(--zcms-accent)}}.zcms-pill{{display:inline-block;font-size:.75rem;font-weight:700;padding:.2rem .55rem;border-radius:999px;background:#e0e7ff;color:var(--zcms-accent)}}.zcms-price strong{{font-size:1.6rem}}.zcms-list-plain{{list-style:none;padding:0;margin:.75rem 0 1rem;display:grid;gap:.35rem}}.zcms-table-wrap{{overflow-x:auto}}.zcms-table{{width:100%;border-collapse:collapse}}.zcms-table th,.zcms-table td{{border:1px solid var(--zcms-border);padding:.55rem;text-align:left}}.zcms-code{{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:var(--zcms-radius);overflow-x:auto}}.zcms-callout{{padding:1rem;border-radius:var(--zcms-radius);border-left:4px solid var(--zcms-accent);background:var(--zcms-card);margin:1rem 0}}.zcms-callout-tip{{border-left-color:#15803d}}.zcms-callout-warning{{border-left-color:#b45309}}.zcms-quote{{border-left:3px solid var(--zcms-border);margin:1rem 0;padding:.25rem 1rem;color:var(--zcms-muted)}}.zcms-video{{margin:0}}.zcms-video video,.zcms-video iframe{{width:100%;border-radius:var(--zcms-radius);border:none;display:block}}.zcms-video-ratio{{position:relative;padding-top:56.25%}}.zcms-video-ratio iframe{{position:absolute;inset:0;width:100%;height:100%}}.zcms-gallery-item{{margin:0}}.zcms-gallery-item img{{width:100%;object-fit:cover;border-radius:var(--zcms-radius);display:block}}.zcms-aspect-16x9 img{{aspect-ratio:16/9}}.zcms-aspect-4x3 img{{aspect-ratio:4/3}}.zcms-aspect-1x1 img{{aspect-ratio:1/1}}.zcms-file-card{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}@media(max-width:900px){{.zcms-docs-layout{{grid-template-columns:1fr}}.zcms-toc{{position:static;border-right:none;border-bottom:1px solid var(--zcms-border);padding:0 0 1rem;margin-bottom:1rem}}}}@media(max-width:720px){{.zcms-hero-split,.zcms-cols-2,.zcms-cols-3,.zcms-cols-4{{grid-template-columns:1fr}}}}\n{}\n</style>\n</head>\n<body class=\"{}\">\n{}{}\n<main>{}</main>\n{}\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<meta name=\"robots\" content=\"{}\">\n<link rel=\"canonical\" href=\"{}\">\n<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n<meta property=\"og:url\" content=\"{}\">\n{}<script type=\"application/ld+json\">{}</script>\n<style>\n{}*{{box-sizing:border-box}}body{{margin:0;background:var(--zcms-bg);color:var(--zcms-text);font-family:var(--zcms-font-sans);font-size:var(--zcms-base-size,16px);line-height:1.68}}img,video{{max-width:100%;height:auto}}a{{color:var(--zcms-accent)}}.zcms-site-header,.zcms-site-footer{{background:var(--zcms-card);border-bottom:1px solid var(--zcms-border)}}.zcms-site-footer{{border-bottom:none;border-top:1px solid var(--zcms-border);margin-top:3rem}}.zcms-site-header-inner,.zcms-site-footer-inner,main{{max-width:var(--zcms-max-w);margin:0 auto;padding:1rem 1.25rem}}.zcms-site-header-inner,.zcms-site-footer-inner{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-header-centered .zcms-site-header-inner{{flex-direction:column;text-align:center}}.zcms-site-brand{{display:inline-flex;align-items:center;gap:.5rem;font-weight:700;text-decoration:none;color:var(--zcms-text)}}.zcms-site-nav{{display:flex;gap:1rem;flex-wrap:wrap}}.zcms-site-nav a{{text-decoration:none;color:var(--zcms-muted);font-weight:600}}main{{padding:var(--zcms-sec-pad,2.25rem) 1.25rem}}.zcms-section{{margin-bottom:var(--zcms-sec-pad,2.25rem)}}h1,h2,h3{{font-family:var(--zcms-font-heading);font-weight:var(--zcms-h-weight,700);line-height:1.25;scroll-margin-top:1.5rem}}.zcms-doc-header{{margin-bottom:2rem;padding-bottom:1.25rem;border-bottom:1px solid var(--zcms-border)}}.zcms-doc-header h1{{margin:.4rem 0 .6rem;font-size:clamp(1.75rem,3.2vw,2.35rem)}}.zcms-doc-header-brief{{padding-bottom:.85rem;margin-bottom:1.35rem}}.zcms-doc-header-brief h1{{font-size:clamp(1.5rem,2.4vw,1.95rem)}}.zcms-doc-meta{{font-size:.9rem;color:var(--zcms-muted);margin-bottom:.65rem}}.zcms-doc-lead{{font-size:1.1rem;color:var(--zcms-muted);margin:0}}.zcms-docs-layout{{display:grid;grid-template-columns:220px minmax(0,1fr);gap:2.25rem;align-items:start}}.zcms-toc{{position:sticky;top:1.5rem;font-size:.9rem;border-right:1px solid var(--zcms-border);padding-right:1rem}}.zcms-toc strong{{display:block;font-size:.78rem;text-transform:uppercase;letter-spacing:.05em;color:var(--zcms-muted);margin-bottom:.6rem}}.zcms-toc ul{{list-style:none;padding:0;margin:0;display:grid;gap:.4rem}}.zcms-toc a{{text-decoration:none;color:var(--zcms-muted);font-weight:500}}.zcms-toc a:hover{{color:var(--zcms-accent)}}.zcms-arch-feature .zcms-article-body{{font-size:1.06rem}}.zcms-arch-landing main{{padding-top:1.5rem}}.zcms-hero-center{{text-align:center}}.zcms-hero-split{{display:grid;grid-template-columns:1.2fr 1fr;gap:1.5rem;align-items:center}}.zcms-btn{{display:inline-block;padding:.65rem 1.15rem;text-decoration:none;border-radius:var(--zcms-btn-radius,var(--zcms-radius));font-weight:600}}.zcms-grid,.zcms-gallery{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}}.zcms-cols-2{{grid-template-columns:repeat(2,minmax(0,1fr))}}.zcms-cols-3{{grid-template-columns:repeat(3,minmax(0,1fr))}}.zcms-cols-4{{grid-template-columns:repeat(4,minmax(0,1fr))}}.zcms-card{{background:var(--zcms-card);border-radius:var(--zcms-radius);padding:1.15rem}}.zcms-card-featured{{border:2px solid var(--zcms-accent)}}.zcms-pill{{display:inline-block;font-size:.75rem;font-weight:700;padding:.2rem .55rem;border-radius:999px;background:#e0e7ff;color:var(--zcms-accent)}}.zcms-price strong{{font-size:1.6rem}}.zcms-list-plain{{list-style:none;padding:0;margin:.75rem 0 1rem;display:grid;gap:.35rem}}.zcms-table-wrap{{overflow-x:auto}}.zcms-table{{width:100%;border-collapse:collapse}}.zcms-table th,.zcms-table td{{border:1px solid var(--zcms-border);padding:.55rem;text-align:left}}.zcms-code{{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:var(--zcms-radius);overflow-x:auto}}.zcms-callout{{padding:1rem;border-radius:var(--zcms-radius);border-left:4px solid var(--zcms-accent);background:var(--zcms-card);margin:1rem 0}}.zcms-callout-tip{{border-left-color:#15803d}}.zcms-callout-warning{{border-left-color:#b45309}}.zcms-quote{{border-left:3px solid var(--zcms-border);margin:1rem 0;padding:.25rem 1rem;color:var(--zcms-muted)}}.zcms-video{{margin:0}}.zcms-video video,.zcms-video iframe{{width:100%;border-radius:var(--zcms-radius);border:none;display:block}}.zcms-video-ratio{{position:relative;padding-top:56.25%}}.zcms-video-ratio iframe{{position:absolute;inset:0;width:100%;height:100%}}.zcms-gallery-item{{margin:0}}.zcms-gallery-item img{{width:100%;object-fit:cover;border-radius:var(--zcms-radius);display:block}}.zcms-aspect-16x9 img{{aspect-ratio:16/9}}.zcms-aspect-4x3 img{{aspect-ratio:4/3}}.zcms-aspect-1x1 img{{aspect-ratio:1/1}}.zcms-file-card{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.zcms-form{{display:grid;gap:.85rem;max-width:640px}}.zcms-form-field{{display:grid;gap:.35rem}}.zcms-form label{{font-weight:600;font-size:.95rem}}.zcms-form input,.zcms-form textarea{{width:100%;padding:.6rem .75rem;border:1px solid var(--zcms-border);border-radius:var(--zcms-radius);font:inherit;background:var(--zcms-bg);color:var(--zcms-text)}}.zcms-form button{{justify-self:start;border:none;cursor:pointer}}.zcms-hp{{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}}@media(max-width:900px){{.zcms-docs-layout{{grid-template-columns:1fr}}.zcms-toc{{position:static;border-right:none;border-bottom:1px solid var(--zcms-border);padding:0 0 1rem;margin-bottom:1rem}}}}@media(max-width:720px){{.zcms-hero-split,.zcms-cols-2,.zcms-cols-3,.zcms-cols-4{{grid-template-columns:1fr}}}}\n{}\n</style>\n</head>\n<body class=\"{}\">\n{}{}\n<main>{}</main>\n{}\n</body>\n</html>\n",
         escape_html(page_lang),
         escape_html(&entry.seo.title),
         escape_html(&entry.seo.description),
@@ -1260,13 +1474,26 @@ pub fn render_document_html_with_template(
     )
 }
 
+fn yaml_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn render_entry_markdown(entry: &ContentEntry) -> String {
     let mut md = format!(
         "---\ntitle: \"{}\"\ndescription: \"{}\"\ncanonical: \"{}\"\nupdated: \"{}\"\n---\n\n",
-        entry.seo.title.replace('"', "\\\""),
-        entry.seo.description.replace('"', "\\\""),
-        entry.seo.canonical_path,
-        entry.updated_at
+        yaml_double_quoted(&entry.seo.title),
+        yaml_double_quoted(&entry.seo.description),
+        yaml_double_quoted(&entry.seo.canonical_path),
+        yaml_double_quoted(&entry.updated_at)
     );
     if !entry.blocks.iter().any(|b| matches!(b, Block::Hero { .. })) {
         md.push_str(&format!("# {}\n\n", entry.seo.title));
@@ -1353,16 +1580,34 @@ pub fn render_entry_markdown(entry: &ContentEntry) -> String {
             Block::FileDownload { title, description, file_url, .. } => {
                 md.push_str(&format!("## {title}\n\n{description}\n\n[Download File]({file_url})\n\n"));
             }
+            Block::ContactForm { heading, description, action_url, .. } => {
+                let target = action_url.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("/api/v1/forms/submit");
+                if description.trim().is_empty() {
+                    md.push_str(&format!("## {heading}\n\nForm endpoint: `{target}`\n\n"));
+                } else {
+                    md.push_str(&format!("## {heading}\n\n{description}\n\nForm endpoint: `{target}`\n\n"));
+                }
+            }
         }
     }
     md
+}
+
+fn is_noindex(entry: &ContentEntry) -> bool {
+    entry
+        .seo
+        .robots
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("noindex")
 }
 
 pub fn render_sitemap_xml(site_url: &str, entries: &[ContentEntry]) -> String {
     let base = site_url.trim_end_matches('/');
     let published: Vec<&ContentEntry> = entries
         .iter()
-        .filter(|e| e.status == EntryStatus::Published)
+        .filter(|e| e.status == EntryStatus::Published && !is_noindex(e))
         .collect();
     let has_i18n = published
         .iter()
@@ -1411,7 +1656,7 @@ pub fn render_llms_txt(site_url: &str, site_name: &str, entries: &[ContentEntry]
     let mut txt = format!("# {site_name}\n\n## Published Pages\n");
     for e in entries
         .iter()
-        .filter(|e| e.status == EntryStatus::Published)
+        .filter(|e| e.status == EntryStatus::Published && !is_noindex(e))
     {
         let md_path = if e.slug == "/" {
             "/index.md".to_string()
@@ -1421,6 +1666,21 @@ pub fn render_llms_txt(site_url: &str, site_name: &str, entries: &[ContentEntry]
         txt.push_str(&format!(
             "- [{}]({}{}) ([Markdown]({}{}))\n",
             e.seo.title, base, e.slug, base, md_path
+        ));
+    }
+    txt
+}
+
+pub fn render_llms_full_txt(site_url: &str, site_name: &str, entries: &[ContentEntry]) -> String {
+    let base = site_url.trim_end_matches('/');
+    let mut txt = format!("# {site_name} — Full Content Index\n\n");
+    for e in entries
+        .iter()
+        .filter(|e| e.status == EntryStatus::Published && !is_noindex(e))
+    {
+        txt.push_str(&format!(
+            "## {} ({}{})\n\n{}\n---\n\n",
+            e.seo.title, base, e.seo.canonical_path, render_entry_markdown(e)
         ));
     }
     txt
@@ -1451,4 +1711,220 @@ pub fn render_rss_xml(site_url: &str, site_name: &str, entries: &[ContentEntry])
     }
     xml.push_str("</channel>\n</rss>\n");
     xml
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::blocks::SeoMeta;
+
+    #[test]
+    fn custom_shell_quote_aware_and_text_escaping() {
+        let html = r#"<a title="x><b>" href="/ok">hi > bye</a>"#;
+        let sanitized = sanitize_custom_shell_html(html);
+        assert_eq!(sanitized, r#"<a title="x&gt;&lt;b&gt;" href="/ok">hi &gt; bye</a>"#);
+        assert!(sanitized.contains("&gt;"));
+    }
+
+    #[test]
+    fn custom_css_blocks_external_urls_and_keeps_local_media() {
+        let css = ".hero { background: url(https://evil.example/track.png); }\n.logo { background: url(/media/logo.webp); }\n.x { background: url(data:image/svg+xml,abc); }\n";
+        let out = sanitize_custom_css_defense_in_depth(css);
+        assert!(!out.contains("evil.example"));
+        assert!(!out.contains("data:image"));
+        assert!(out.contains("url(/media/logo.webp)"));
+    }
+
+    #[test]
+    fn markdown_frontmatter_strips_newlines() {
+        let entry = ContentEntry {
+            id: "t1".to_string(),
+            collection: "pages".to_string(),
+            slug: "/test".to_string(),
+            status: EntryStatus::Published,
+            seo: SeoMeta {
+                title: "Line1\n---\ninjected: true".to_string(),
+                description: "Desc\r\nkey: val".to_string(),
+                canonical_path: "/test\nevil".to_string(),
+                robots: None,
+                og_image: None,
+                og_image_alt: None,
+                extra_json_ld: None,
+            },
+            author: None,
+            tags: Vec::new(),
+            excerpt: None,
+            locale: "en".to_string(),
+            translation_group: None,
+            publish_at: None,
+            unpublish_at: None,
+            review_stage: None,
+            review_note: None,
+            custom_fields: std::collections::BTreeMap::new(),
+            template_id: None,
+            layout_overrides: None,
+            blocks: Vec::new(),
+            published_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        let md = render_entry_markdown(&entry);
+        let frontmatter = md
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split("\n---\n").next())
+            .unwrap_or("");
+        assert_eq!(frontmatter.lines().count(), 4, "frontmatter was: {frontmatter:?}");
+        assert!(frontmatter.contains(r#"title: "Line1 --- injected: true""#));
+        assert!(frontmatter.contains(r#"description: "Desc  key: val""#));
+        assert!(frontmatter.contains(r#"canonical: "/test evil""#));
+    }
+
+    #[test]
+    fn noindex_excluded_from_sitemap_and_llms_and_standard_emits_h1() {
+        let e = ContentEntry {
+            id: "ni1".to_string(),
+            collection: "pages".to_string(),
+            slug: "/hidden-lp".to_string(),
+            status: EntryStatus::Published,
+            seo: SeoMeta {
+                title: "Hidden Landing".to_string(),
+                description: "Hidden from search engines and sitemap output.".to_string(),
+                canonical_path: "/hidden-lp".to_string(),
+                robots: Some("noindex, nofollow".to_string()),
+                og_image: None,
+                og_image_alt: None,
+                extra_json_ld: None,
+            },
+            author: None,
+            tags: Vec::new(),
+            excerpt: None,
+            locale: "en".to_string(),
+            translation_group: None,
+            publish_at: None,
+            unpublish_at: None,
+            review_stage: None,
+            review_note: None,
+            custom_fields: std::collections::BTreeMap::new(),
+            template_id: None,
+            layout_overrides: None,
+            blocks: Vec::new(),
+            published_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        assert!(!render_sitemap_xml("https://example.com", &[e.clone()]).contains("/hidden-lp"));
+        assert!(!render_llms_txt("https://example.com", "Site", &[e.clone()]).contains("/hidden-lp"));
+        let html = render_document_html_with_template(
+            "https://example.com",
+            "Site",
+            &e,
+            &ThemeTokens::default(),
+            &SiteLayout::default(),
+            &SiteIntegrations::default(),
+            &[],
+            &CustomThemeShell::default(),
+            &builtin_standard_template(),
+        );
+        assert_eq!(html.matches("<h1").count(), 1);
+    }
+
+    #[test]
+    fn contact_form_extra_json_ld_css_cap_robots_and_llms_full() {
+        // 1. custom_css allows 60 KB, blocks > 64 KB
+        let mut layout = SiteLayout::default();
+        layout.custom_css = "a{color:#000}".repeat(4_700); // ~61 KB
+        assert!(crate::blocks::validate_site_layout(&layout).is_ok());
+        layout.custom_css = "a{color:#000}".repeat(5_200); // > 65 KB
+        assert!(crate::blocks::validate_site_layout(&layout).is_err());
+
+        // 2. custom_robots_txt allows valid rules, blocks control bytes
+        let mut r_layout = SiteLayout::default();
+        r_layout.custom_robots_txt = "User-agent: GPTBot\nAllow: /\n".to_string();
+        assert!(crate::blocks::validate_site_layout(&r_layout).is_ok());
+        r_layout.custom_robots_txt = "User-agent: *\0Allow: /".to_string();
+        assert!(crate::blocks::validate_site_layout(&r_layout).is_err());
+
+        // 3. ContactForm + extra_json_ld validate, render, and appear in llms-full.txt
+        let entry = ContentEntry {
+            id: "contact".to_string(),
+            collection: "pages".to_string(),
+            slug: "/contact".to_string(),
+            status: EntryStatus::Published,
+            seo: SeoMeta {
+                title: "Contact Agency".to_string(),
+                description: "Get in touch with our web engineering team for site migrations.".to_string(),
+                canonical_path: "/contact".to_string(),
+                robots: None,
+                og_image: None,
+                og_image_alt: None,
+                extra_json_ld: Some(json!([
+                    { "@type": "ProfessionalService", "name": "Demo Agency" },
+                    { "@type": "SpeakableSpecification", "cssSelector": ["h1"] }
+                ])),
+            },
+            author: None,
+            tags: Vec::new(),
+            excerpt: None,
+            locale: "en".to_string(),
+            translation_group: None,
+            publish_at: None,
+            unpublish_at: None,
+            review_stage: None,
+            review_note: None,
+            custom_fields: std::collections::BTreeMap::new(),
+            template_id: None,
+            layout_overrides: None,
+            blocks: vec![Block::ContactForm {
+                form_name: "sales".to_string(),
+                heading: "Start a Project".to_string(),
+                description: "Replies within one business day.".to_string(),
+                submit_label: "Send Inquiry".to_string(),
+                success_message: "Inquiry saved!".to_string(),
+                action_url: None,
+                show_name: true,
+                show_email: true,
+                show_message: true,
+                message_placeholder: "Project details".to_string(),
+            }],
+            published_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        assert!(crate::blocks::validate_entry(&entry).is_ok());
+
+        let html = render_document_html_with_template_and_state(
+            "https://example.com",
+            "Demo",
+            &entry,
+            &ThemeTokens::default(),
+            &SiteLayout::default(),
+            &SiteIntegrations::default(),
+            &[],
+            &CustomThemeShell::default(),
+            &builtin_standard_template(),
+            Some("sales"),
+        );
+        assert!(html.contains(r#"<form class="zcms-form zcms-card" method="POST" action="/api/v1/forms/submit">"#));
+        assert!(html.contains(r#"name="_hp""#));
+        assert!(html.contains("Inquiry saved!"));
+        assert!(html.contains(r#""@type":"ProfessionalService""#));
+        assert!(html.contains(r#""@type":"SpeakableSpecification""#));
+
+        let md = render_entry_markdown(&entry);
+        assert!(md.contains("Start a Project") && md.contains("/api/v1/forms/submit"));
+
+        let mut draft = entry.clone();
+        draft.slug = "/draft-secret".to_string();
+        draft.status = EntryStatus::Draft;
+        let llms_full = render_llms_full_txt("https://example.com", "Demo", &[entry.clone(), draft]);
+        assert!(llms_full.contains("Contact Agency") && !llms_full.contains("/draft-secret"));
+
+        // 4. Reject invalid extra_json_ld (missing @type) and unsafe ContactForm action_url
+        let mut bad_ld = entry.clone();
+        bad_ld.seo.extra_json_ld = Some(json!({ "name": "NoType" }));
+        assert!(crate::blocks::validate_entry(&bad_ld).is_err());
+
+        let mut bad_form = entry.clone();
+        if let Block::ContactForm { ref mut action_url, .. } = bad_form.blocks[0] {
+            *action_url = Some("javascript:alert(1)".to_string());
+        }
+        assert!(crate::blocks::validate_entry(&bad_form).is_err());
+    }
 }

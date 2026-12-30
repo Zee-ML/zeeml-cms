@@ -1,14 +1,12 @@
 use crate::config::CmsConfig;
+use crate::http_client::{connect_tls, decode_chunked_body_bounded, parse_http_url};
 use crate::media::{decode_base64, max_bytes_for_mime};
 use crate::storage::CmsStorage;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeeml_cms_core::Block;
 
@@ -114,50 +112,12 @@ struct ParsedSidecarUrl {
 }
 
 fn parse_sidecar_url(raw: &str) -> Result<ParsedSidecarUrl, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
-        return Err("Invalid sidecar URL configuration.".to_string());
-    }
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("Sidecar URL must start with http:// or https://".to_string());
-    };
-    let (authority, path_part) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return Err("Invalid sidecar host authority.".to_string());
-    }
-    let (host, port) = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return Err("Invalid IPv6 host in sidecar URL.".to_string());
-        };
-        let h = &authority[1..end];
-        let p = authority[end + 1..]
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(if is_https { 443 } else { 80 });
-        (h.to_string(), p)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str
-            .parse::<u16>()
-            .map_err(|_| "Invalid port in sidecar URL.".to_string())?;
-        (h.to_string(), p)
-    } else {
-        (authority.to_string(), if is_https { 443 } else { 80 })
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err("Invalid hostname in sidecar URL.".to_string());
-    }
-    let clean_path = path_part.trim_end_matches('/').to_string();
+    let parsed = parse_http_url(raw.trim().trim_end_matches('/'), false)?;
+    let clean_path = parsed.path_and_query.trim_end_matches('/').to_string();
     Ok(ParsedSidecarUrl {
-        is_https,
-        host,
-        port,
+        is_https: parsed.is_https,
+        host: parsed.host,
+        port: parsed.port,
         base_path: clean_path,
     })
 }
@@ -167,34 +127,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("Truncated chunked response from assistant service.".to_string());
-        };
-        let line_end = pos + rel_end;
-        let size_line = String::from_utf8_lossy(&raw[pos..line_end]);
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "Malformed chunk size from assistant service.".to_string())?;
-        pos = line_end + 2;
-        if chunk_len == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return Err("Assistant response exceeded size limit.".to_string());
-        }
-        if pos.saturating_add(chunk_len) > raw.len() {
-            return Err("Incomplete chunk body from assistant service.".to_string());
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
-        }
-    }
-    Ok(out)
+    decode_chunked_body_bounded(raw, max_bytes)
 }
 
 fn read_http_response_bounded<R: Read>(
@@ -350,18 +283,8 @@ fn sidecar_http_request(
     req.push_str("\r\n");
 
     if parsed.is_https {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| "TLS initialization failed for assistant service.".to_string())?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = ServerName::try_from(parsed.host.clone())
-            .map_err(|_| "Invalid TLS server name for assistant service.".to_string())?;
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
+        let mut tls = connect_tls(tcp, &parsed.host)
             .map_err(|_| "TLS handshake initialization failed.".to_string())?;
-        let mut tls = StreamOwned::new(conn, tcp);
         tls.write_all(req.as_bytes())
             .and_then(|_| {
                 if !body_slice.is_empty() {

@@ -2,10 +2,13 @@ mod ai;
 mod config;
 mod crawler_pulse;
 mod crypto;
+mod exporter;
 mod guardrails;
+mod http_client;
 mod log_tailer;
 mod mcp;
 mod media;
+mod migrate;
 mod server;
 mod smtp;
 mod storage;
@@ -161,8 +164,20 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "migrate" => {
+            if let Err(e) = migrate::runner::run_cli_migrate(&args[1..], &cfg) {
+                eprintln!("[zeeml-cms migrate] Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "export" => {
+            if let Err(e) = exporter::run_cli_export(&args[1..], &cfg) {
+                eprintln!("[zeeml-cms export] Error: {e}");
+                std::process::exit(1);
+            }
+        }
         other => {
-            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|mcp|keygen-release|sign-manifest]");
+            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|migrate|export|mcp|keygen-release|sign-manifest]");
             std::process::exit(2);
         }
     }

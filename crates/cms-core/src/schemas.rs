@@ -223,7 +223,9 @@ pub fn validate_entry_against_schema_with_components(
             continue;
         }
 
-        let v = val.unwrap();
+        let Some(v) = val else {
+            continue;
+        };
         match field.field_type {
             FieldType::Text | FieldType::LongText | FieldType::Uid => {
                 let Some(s) = v.as_str() else {
@@ -448,6 +450,7 @@ mod tests {
                 robots: None,
                 og_image: None,
                 og_image_alt: None,
+                extra_json_ld: None,
             },
             author: None,
             tags: vec![],

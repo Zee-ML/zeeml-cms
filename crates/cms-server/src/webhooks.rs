@@ -1,76 +1,14 @@
 use crate::crypto::hmac_sha256_hex;
-use crate::guardrails::is_ssrf_safe_ip;
+use crate::http_client::{connect_tls, http_get_bytes, parse_http_url, resolve_ssrf_safe_addr};
 use crate::storage::{CmsStorage, WebhookDelivery, WebhookSubscription};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::TcpStream;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WEBHOOK_TIMEOUT_SECS: u64 = 5;
 const MAX_RESPONSE_SNIPPET: usize = 240;
-
-struct ParsedUrl {
-    is_https: bool,
-    host: String,
-    port: u16,
-    path_and_query: String,
-}
-
-fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
-    let trimmed = url.trim();
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("Webhook URL must start with http:// or https://".to_string());
-    };
-    let (authority, path_part) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return Err("Invalid webhook host authority".to_string());
-    }
-    let (host, port) = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return Err("Invalid IPv6 host in webhook URL".to_string());
-        };
-        let h = &authority[1..end];
-        let p = authority[end + 1..]
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(if is_https { 443 } else { 80 });
-        (h.to_string(), p)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str
-            .parse::<u16>()
-            .map_err(|_| "Invalid port in webhook URL".to_string())?;
-        (h.to_string(), p)
-    } else {
-        (authority.to_string(), if is_https { 443 } else { 80 })
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err("Invalid hostname in webhook URL".to_string());
-    }
-    let clean_path: String = path_part
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-        .collect();
-    Ok(ParsedUrl {
-        is_https,
-        host,
-        port,
-        path_and_query: if clean_path.is_empty() {
-            "/".to_string()
-        } else {
-            clean_path
-        },
-    })
-}
 
 fn is_valid_custom_header(key: &str, value: &str) -> bool {
     let k = key.trim();
@@ -90,26 +28,6 @@ fn is_valid_custom_header(key: &str, value: &str) -> bool {
         lower.as_str(),
         "host" | "content-length" | "transfer-encoding" | "connection" | "content-type"
     )
-}
-
-fn resolve_ssrf_safe_addr(host: &str, port: u16, allow_local_for_test: bool) -> Result<SocketAddr, String> {
-    let lower = host.to_ascii_lowercase();
-    if !allow_local_for_test && (lower == "localhost" || lower.ends_with(".local")) {
-        return Err("Blocked localhost/.local target (SSRF guard)".to_string());
-    }
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("No IP addresses resolved for {host}"));
-    }
-    for addr in addrs {
-        if allow_local_for_test || is_ssrf_safe_ip(addr.ip()) {
-            return Ok(addr);
-        }
-    }
-    Err(format!("Resolved IP for {host} is private/loopback/reserved (SSRF guard)"))
 }
 
 fn read_http_response<R: Read>(mut stream: R) -> Result<(u16, String), String> {
@@ -182,7 +100,7 @@ pub fn deliver_webhook_now(
     let body_bytes = envelope.to_string().into_bytes();
 
     let result: Result<(u16, String), String> = (|| {
-        let parsed = parse_http_url(&hook.url)?;
+        let parsed = parse_http_url(&hook.url, false)?;
         let addr = resolve_ssrf_safe_addr(&parsed.host, parsed.port, allow_local_for_test)?;
         let timeout = Duration::from_secs(WEBHOOK_TIMEOUT_SECS);
         let tcp = TcpStream::connect_timeout(&addr, timeout)
@@ -190,13 +108,7 @@ pub fn deliver_webhook_now(
         let _ = tcp.set_read_timeout(Some(timeout));
         let _ = tcp.set_write_timeout(Some(timeout));
 
-        let host_hdr = if (parsed.is_https && parsed.port == 443)
-            || (!parsed.is_https && parsed.port == 80)
-        {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
+        let host_hdr = parsed.host_header();
 
         let mut req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ZeeML-CMS-Webhook/0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-ZeeML-Event: {}\r\nX-ZeeML-Delivery: {}\r\nConnection: close\r\n",
@@ -218,18 +130,7 @@ pub fn deliver_webhook_now(
         req.push_str("\r\n");
 
         if parsed.is_https {
-            let mut root_store = RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("TLS protocol config error: {e}"))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let server_name = ServerName::try_from(parsed.host.clone())
-                .map_err(|_| format!("Invalid TLS server name: {}", parsed.host))?;
-            let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
-                .map_err(|e| format!("TLS connection init failed: {e}"))?;
-            let mut tls = StreamOwned::new(conn, tcp);
+            let mut tls = connect_tls(tcp, &parsed.host)?;
             tls.write_all(req.as_bytes())
                 .and_then(|_| tls.write_all(&body_bytes))
                 .and_then(|_| tls.flush())
@@ -281,77 +182,20 @@ pub fn deliver_webhook_now(
 /// Downloads a remote image (HTTP/HTTPS, <= 5 MB, SSRF-verified IP, zero redirects) for Media Library "Import from URL".
 pub fn download_remote_image(url: &str) -> Result<(String, String, Vec<u8>), String> {
     const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-    let parsed = parse_http_url(url)?;
-    let addr = resolve_ssrf_safe_addr(&parsed.host, parsed.port, false)?;
-    let timeout = Duration::from_secs(WEBHOOK_TIMEOUT_SECS);
-    let tcp = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("Connect failed: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
-
-    let host_hdr = if (parsed.is_https && parsed.port == 443)
-        || (!parsed.is_https && parsed.port == 80)
-    {
-        parsed.host.clone()
-    } else {
-        format!("{}:{}", parsed.host, parsed.port)
-    };
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ZeeML-CMS-MediaImporter/0.1\r\nAccept: image/*\r\nConnection: close\r\n\r\n",
-        parsed.path_and_query, host_hdr
-    );
-
-    let mut raw = Vec::new();
-    if parsed.is_https {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS protocol config error: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = ServerName::try_from(parsed.host.clone())
-            .map_err(|_| format!("Invalid TLS server name: {}", parsed.host))?;
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
-            .map_err(|e| format!("TLS init failed: {e}"))?;
-        let mut tls = StreamOwned::new(conn, tcp);
-        tls.write_all(req.as_bytes())
-            .and_then(|_| tls.flush())
-            .map_err(|e| format!("TLS write failed: {e}"))?;
-        let mut limited = tls.take((MAX_IMAGE_BYTES + 16_384) as u64);
-        let _ = limited.read_to_end(&mut raw);
-    } else {
-        let mut tcp = tcp;
-        tcp.write_all(req.as_bytes())
-            .and_then(|_| tcp.flush())
-            .map_err(|e| format!("HTTP write failed: {e}"))?;
-        let mut limited = tcp.take((MAX_IMAGE_BYTES + 16_384) as u64);
-        let _ = limited.read_to_end(&mut raw);
+    let parsed = parse_http_url(url, false)?;
+    let resp = http_get_bytes(
+        url,
+        "image/*",
+        &[],
+        MAX_IMAGE_BYTES,
+        WEBHOOK_TIMEOUT_SECS,
+        false,
+        false,
+    )?;
+    if resp.status != 200 {
+        return Err(format!("Remote image URL returned HTTP {}", resp.status));
     }
-
-    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("Invalid HTTP response from remote image URL".to_string());
-    };
-    let hdr_text = String::from_utf8_lossy(&raw[..split_pos]);
-    let status = hdr_text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status != 200 {
-        return Err(format!("Remote image URL returned HTTP {status}"));
-    }
-    let mut mime = String::new();
-    for line in hdr_text.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-type") {
-                mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            }
-        }
-    }
-    let body = raw[split_pos + 4..].to_vec();
-    if body.is_empty() || body.len() > MAX_IMAGE_BYTES {
+    if resp.body.is_empty() || resp.body.len() > MAX_IMAGE_BYTES {
         return Err("Downloaded image must be between 1 byte and 5 MB".to_string());
     }
     let filename = parsed
@@ -364,10 +208,49 @@ pub fn download_remote_image(url: &str) -> Result<(String, String, Vec<u8>), Str
         .filter(|s| !s.is_empty())
         .unwrap_or("imported-image.png")
         .to_string();
-    Ok((filename, mime, body))
+    Ok((filename, resp.content_type, resp.body))
 }
 
-/// Fires all enabled webhooks subscribed to `event` asynchronously on a background thread.
+struct WebhookJob {
+    storage: Arc<CmsStorage>,
+    hooks: Vec<WebhookSubscription>,
+    event: String,
+    payload: Value,
+}
+
+fn webhook_worker_tx() -> &'static mpsc::SyncSender<WebhookJob> {
+    static TX: OnceLock<mpsc::SyncSender<WebhookJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        const WORKER_COUNT: usize = 2;
+        const QUEUE_CAPACITY: usize = 256;
+        let (tx, rx) = mpsc::sync_channel::<WebhookJob>(QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for _ in 0..WORKER_COUNT {
+            let rx_clone = Arc::clone(&shared_rx);
+            std::thread::spawn(move || loop {
+                let job = {
+                    let guard = match rx_clone.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    guard.recv()
+                };
+                match job {
+                    Ok(j) => {
+                        for hook in j.hooks {
+                            let delivery = deliver_webhook_now(&hook, &j.event, &j.payload, false);
+                            let _ = j.storage.record_webhook_delivery(&delivery);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            });
+        }
+        tx
+    })
+}
+
+/// Enqueues enabled webhooks subscribed to `event` onto a bounded background worker pool.
 pub fn dispatch_webhooks_async(storage: Arc<CmsStorage>, event: &str, payload: Value) {
     let hooks = match storage.list_webhooks() {
         Ok(list) => list,
@@ -375,21 +258,20 @@ pub fn dispatch_webhooks_async(storage: Arc<CmsStorage>, event: &str, payload: V
     };
     let matching: Vec<WebhookSubscription> = hooks
         .into_iter()
-        .filter(|h| {
-            h.enabled
-                && (h.events.iter().any(|e| e == event || e == "*"))
-        })
+        .filter(|h| h.enabled && h.events.iter().any(|e| e == event || e == "*"))
         .collect();
     if matching.is_empty() {
         return;
     }
-    let ev = event.to_string();
-    std::thread::spawn(move || {
-        for hook in matching {
-            let delivery = deliver_webhook_now(&hook, &ev, &payload, false);
-            let _ = storage.record_webhook_delivery(&delivery);
-        }
-    });
+    let job = WebhookJob {
+        storage,
+        hooks: matching,
+        event: event.to_string(),
+        payload,
+    };
+    if let Err(mpsc::TrySendError::Full(_)) = webhook_worker_tx().try_send(job) {
+        eprintln!("[zeeml-cms] webhook queue full (256); dropping event '{event}'");
+    }
 }
 
 #[cfg(test)]

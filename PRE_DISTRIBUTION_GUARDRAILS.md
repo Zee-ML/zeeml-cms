@@ -75,11 +75,11 @@
 
 | Gate | Requirement | Status |
 |---|---|---|
-| **G1** | `https://releases.zeeml.com/cms/releases.json` live + Ed25519 signed `v1.1.0` (`v1.2.0` ready to tag) | **READY** (`v1.1.0` live; push & tag `v1.2.0`) |
-| **G2** | `zeeml.com/cms`, `/docs/cms-quickstart`, and GitHub Releases live (`200 OK`, 0 `.exe` links) | **DONE** (`7/7` Gate 2 suites + live `200 OK`) |
+| **G1** | `https://releases.zeeml.com/cms/releases.json` live + Ed25519 signed `v1.2.0` (`v1.3.0` staged locally) | **READY** (push & tag `v1.3.0` in Phase 2) |
+| **G2** | `zeeml.com/cms`, `/docs/cms-quickstart`, and GitHub Releases live (`200 OK`, 0 `.exe` links) | **DONE** (sync `v1.3.0` after Phase 3) |
 | **G3** | Real production Ed25519 public key compiled into `updater.rs` | **DONE** (`7a947f030f10...`) |
-| **G4** | 4-platform release binaries + SHA-256 verified via GitHub Actions CI + R2 | **DONE** (`windows-x86_64`, `linux-x86_64`, `linux-aarch64`, `macos-arm64`) |
-| **G5** | Staging upgrade + rollback + Docker boot-time auto-migration tests | **DONE** (`65/65` Rust tests passing, `0` warnings) |
-| **G6** | Production fail-closed auth + brute-force limiter + `seo:ingest` RBAC + MCP | **DONE** (`65/65` tests, `0` warnings) |
-| **G7** | Deploy isolation (`PROTECTED_PATTERNS`) + `3.42–4.52 MB` pure-Rust binaries (`3.58 MB` Windows, `4.52 MB` Linux x64) | **DONE** (`0` forbidden strings) |
+| **G4** | 4-platform release binaries + SHA-256 verified via GitHub Actions CI + R2 | **STAGED** (`v1.3.0` CI will verify all 4 platforms) |
+| **G5** | Staging upgrade + rollback + migration + static export + Docker auto-migration tests | **DONE** (`119/119` Rust tests passing, `0` warnings) |
+| **G6** | Production fail-closed auth + brute-force limiter + `seo:ingest` RBAC + MCP + HTTP framing guards | **DONE** (`119/119` tests, `0` warnings) |
+| **G7** | Deploy isolation (`PROTECTED_PATTERNS`) + under `5.00 MiB` pure-Rust binary (`437.1 KB` Wasm engine) | **READY** (Windows x64 verified locally; verify Linux x64 in CI) |
 | **G8** | Official `Dockerfile` (`ZEEML_CMS_CONTAINER=1`) + thin wrappers (`npx`/`pip`/`VSX`) | **Dockerfile DONE**; `npx`/`pip`/`VSX` Phase 3 |

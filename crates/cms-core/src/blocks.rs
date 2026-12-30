@@ -107,6 +107,40 @@ pub enum Block {
         #[serde(default)]
         file_size_label: String,
     },
+    ContactForm {
+        #[serde(default = "default_form_name")]
+        form_name: String,
+        heading: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default = "default_submit_label")]
+        submit_label: String,
+        #[serde(default = "default_form_success_message")]
+        success_message: String,
+        #[serde(default)]
+        action_url: Option<String>,
+        #[serde(default = "default_true_bool")]
+        show_name: bool,
+        #[serde(default = "default_true_bool")]
+        show_email: bool,
+        #[serde(default = "default_true_bool")]
+        show_message: bool,
+        #[serde(default)]
+        message_placeholder: String,
+    },
+}
+
+fn default_form_name() -> String {
+    "contact".to_string()
+}
+fn default_submit_label() -> String {
+    "Send Message".to_string()
+}
+fn default_form_success_message() -> String {
+    "Thank you! Your message has been received.".to_string()
+}
+fn default_true_bool() -> bool {
+    true
 }
 
 fn default_gallery_cols() -> u8 {
@@ -193,6 +227,8 @@ pub struct SiteLayout {
     pub verification_meta: Option<String>,
     #[serde(default)]
     pub custom_css: String,
+    #[serde(default)]
+    pub custom_robots_txt: String,
 }
 
 fn default_header_style() -> String {
@@ -223,6 +259,7 @@ impl Default for SiteLayout {
             footer_text: "Published with ZeeML CMS.".to_string(),
             verification_meta: None,
             custom_css: String::new(),
+            custom_robots_txt: String::new(),
         }
     }
 }
@@ -240,6 +277,8 @@ pub struct SeoMeta {
     pub og_image: Option<String>,
     #[serde(default)]
     pub og_image_alt: Option<String>,
+    #[serde(default)]
+    pub extra_json_ld: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -353,8 +392,8 @@ pub fn validate_site_layout(layout: &SiteLayout) -> Result<(), Vec<String>> {
         }
     }
     let lower_css = layout.custom_css.to_ascii_lowercase();
-    if layout.custom_css.len() > 16_384 {
-        errors.push("custom_css exceeds 16 KB limit".to_string());
+    if layout.custom_css.len() > 65_536 {
+        errors.push("custom_css exceeds 64 KB limit".to_string());
     }
     if lower_css.contains("</style")
         || lower_css.contains("<script")
@@ -365,6 +404,16 @@ pub fn validate_site_layout(layout: &SiteLayout) -> Result<(), Vec<String>> {
         || lower_css.contains("data:text/html")
     {
         errors.push("custom_css contains disallowed directive (@import, </style, <script, expression, or unsafe URL)".to_string());
+    }
+    if layout.custom_robots_txt.len() > 16_384 {
+        errors.push("custom_robots_txt exceeds 16 KB limit".to_string());
+    }
+    if layout
+        .custom_robots_txt
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+    {
+        errors.push("custom_robots_txt contains disallowed control characters".to_string());
     }
     if errors.is_empty() {
         Ok(())
@@ -379,15 +428,46 @@ pub fn validate_entry(entry: &ContentEntry) -> Result<(), Vec<String>> {
     if entry.slug.trim().is_empty() || !entry.slug.starts_with('/') {
         errors.push("slug must start with '/'".to_string());
     }
+    if entry.slug.len() > 256 {
+        errors.push("slug must be at most 256 characters".to_string());
+    }
     if entry.seo.title.trim().is_empty() {
         errors.push("seo.title must not be empty".to_string());
+    }
+    if entry.seo.title.len() > 300 {
+        errors.push("seo.title must be at most 300 characters".to_string());
     }
     if entry.seo.description.trim().is_empty() {
         errors.push("seo.description must not be empty".to_string());
     }
+    if entry.seo.description.len() > 1000 {
+        errors.push("seo.description must be at most 1000 characters".to_string());
+    }
     if let Some(ref og) = entry.seo.og_image {
         if !og.trim().is_empty() && !is_safe_url(og) {
             errors.push(format!("seo.og_image: unsafe url '{og}'"));
+        }
+    }
+    if let Some(ref extra) = entry.seo.extra_json_ld {
+        let serialized = serde_json::to_string(extra).unwrap_or_default();
+        if serialized.len() > 16_384 {
+            errors.push("seo.extra_json_ld exceeds 16 KB limit".to_string());
+        } else {
+            let valid_node = |v: &serde_json::Value| {
+                v.as_object()
+                    .and_then(|o| o.get("@type"))
+                    .and_then(|t| t.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            };
+            let ok = match extra {
+                serde_json::Value::Object(_) => valid_node(extra),
+                serde_json::Value::Array(arr) => !arr.is_empty() && arr.iter().all(valid_node),
+                _ => false,
+            };
+            if !ok {
+                errors.push("seo.extra_json_ld must be a JSON-LD object or non-empty array of objects each with a non-empty \"@type\" string".to_string());
+            }
         }
     }
     if let Some(ref ov) = entry.layout_overrides {
@@ -457,6 +537,35 @@ pub fn validate_entry(entry: &ContentEntry) -> Result<(), Vec<String>> {
             Block::FileDownload { file_url, .. } => {
                 if !is_safe_url(file_url) {
                     errors.push(format!("block[{idx}]: unsafe file_url '{file_url}'"));
+                }
+            }
+            Block::ContactForm {
+                form_name,
+                heading,
+                action_url,
+                ..
+            } => {
+                if heading.trim().is_empty() {
+                    errors.push(format!("block[{idx}]: contact_form requires non-empty heading"));
+                }
+                let fn_trim = form_name.trim();
+                if fn_trim.is_empty()
+                    || fn_trim.len() > 64
+                    || !fn_trim
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    errors.push(format!(
+                        "block[{idx}]: contact_form form_name must be 1-64 chars (ASCII alphanumeric, '-', '_')"
+                    ));
+                }
+                if let Some(ref u) = action_url {
+                    let ut = u.trim();
+                    if !ut.is_empty()
+                        && (!is_safe_url(ut) || ut.to_ascii_lowercase().starts_with("mailto:"))
+                    {
+                        errors.push(format!("block[{idx}]: unsafe contact_form action_url '{u}'"));
+                    }
                 }
             }
             Block::AudioEmbed { audio_url: Some(url), .. } if !is_safe_url(url) => {

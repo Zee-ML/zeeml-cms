@@ -4,7 +4,7 @@ use crate::crawler_pulse::{
     bot_ranges_meta, build_crawl_event_rich, build_crawler_pulse_with_diagnostics,
     load_cached_bot_ranges, parse_access_logs, sync_official_bot_ranges, CrawlerDiagnostics,
 };
-use crate::guardrails::{constant_time_eq, is_same_origin_csrf_safe};
+use crate::guardrails::{constant_time_eq, is_same_origin_csrf_safe_ext};
 use crate::log_tailer::{spawn_log_tailer, LogTailerStatus};
 use crate::media::decode_base64;
 use crate::smtp::send_smtp_email;
@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeeml_cms_core::{
     analyze_site_health_with_templates, audit_entry, find_starter_template,
     list_builtin_page_templates, list_starter_templates, render_document_html_with_template,
-    render_entry_markdown, render_llms_txt, render_rss_xml, render_sitemap_xml,
+    render_document_html_with_template_and_state, render_entry_markdown, render_llms_full_txt,
+    render_llms_txt, render_rss_xml, render_sitemap_xml,
     resolve_effective_template, strip_private_fields, validate_entry,
     validate_entry_against_schema_with_components, validate_integrations, validate_site_layout,
     ComponentSchema, ContentEntry, ContentTypeSchema, CustomThemeShell, EntryStatus, PageTemplate,
@@ -124,12 +125,19 @@ pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String
         });
     }
 
-    // P2 Background Scheduled Publish / Unpublish worker (checks every 30s)
+    // P2 Background Scheduled Publish / Unpublish worker (checks every 30s) + hourly session sweep
     {
         let sched_store = Arc::clone(&storage);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(30));
-            let _ = run_scheduled_transitions(Arc::clone(&sched_store));
+        std::thread::spawn(move || {
+            let mut ticks: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let _ = run_scheduled_transitions(Arc::clone(&sched_store));
+                ticks = ticks.wrapping_add(1);
+                if ticks % 120 == 0 {
+                    let _ = sched_store.prune_expired_sessions();
+                }
+            }
         });
     }
 
@@ -389,6 +397,46 @@ fn login_limiter() -> &'static LoginRateLimiter {
     LIMITER.get_or_init(LoginRateLimiter::new)
 }
 
+const FORM_WINDOW_SECS: u64 = 60;
+const FORM_MAX_PER_IP: usize = 10;
+
+struct FormRateLimiter {
+    buckets: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl FormRateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_and_record(&self, key: &str) -> Option<u64> {
+        let now = Instant::now();
+        let window = Duration::from_secs(FORM_WINDOW_SECS);
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.retain(|_, v| {
+                v.retain(|t| now.duration_since(*t) < window);
+                !v.is_empty()
+            });
+        }
+        let times = map.entry(key.to_string()).or_default();
+        times.retain(|t| now.duration_since(*t) < window);
+        if times.len() >= FORM_MAX_PER_IP {
+            let elapsed = now.duration_since(times[0]).as_secs();
+            return Some(FORM_WINDOW_SECS.saturating_sub(elapsed).max(1));
+        }
+        times.push(now);
+        None
+    }
+}
+
+fn form_limiter() -> &'static FormRateLimiter {
+    static LIMITER: OnceLock<FormRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(FormRateLimiter::new)
+}
+
 pub(crate) enum AuthIdentity {
     AdminSession(AdminUserPublic),
     EnvMasterToken,
@@ -488,6 +536,9 @@ fn required_permission(method: &str, path: &str) -> &'static str {
     if path.starts_with("/api/v1/seo/") {
         return if is_write { "seo:write" } else { "seo:read" };
     }
+    if path.starts_with("/api/v1/migrate/") {
+        return "settings:write";
+    }
     if path.starts_with("/api/v1/theme")
         || path.starts_with("/api/v1/layout")
         || path.starts_with("/api/v1/integrations")
@@ -568,6 +619,10 @@ fn is_sensitive_admin_get(path: &str) -> bool {
         || path == "/api/v1/webhooks"
         || path == "/api/v1/webhooks/deliveries"
         || path == "/api/v1/forms/submissions"
+        || path == "/api/v1/revisions"
+        || path == "/api/v1/integrations"
+        || path == "/api/v1/theme/shell"
+        || path == "/api/v1/seo/setup-snippets"
         || path == "/api/v1/system/backup"
         || path == "/api/v1/system/diagnostic"
         || path == "/api/v1/ai/status"
@@ -582,6 +637,16 @@ fn public_policy_allows_anonymous(policy: &PublicApiPolicy, method: &str, path: 
     if method != "GET" {
         return true;
     }
+    if matches!(
+        path,
+        "/api/v1/health"
+            | "/api/v1/settings/branding"
+            | "/api/v1/templates"
+            | "/api/v1/page-templates"
+            | "/api/v1/redirects"
+    ) {
+        return true;
+    }
     if path == "/api/v1/entries" {
         return policy.entries_read;
     }
@@ -594,10 +659,10 @@ fn public_policy_allows_anonymous(policy: &PublicApiPolicy, method: &str, path: 
     if path == "/api/v1/schemas" || path == "/api/v1/components" {
         return policy.schemas_read;
     }
-    if path.starts_with("/api/v1/seo/") {
+    if path == "/api/v1/seo/site-health" || path == "/api/v1/seo/crawler-pulse" {
         return policy.seo_read;
     }
-    true
+    false
 }
 
 fn build_session_cookie(raw_token: &str, max_age_secs: u64, is_prod: bool) -> String {
@@ -691,8 +756,9 @@ pub(crate) fn handle_connection(
     storage: Arc<CmsStorage>,
 ) -> Result<(), std::io::Error> {
     let req_started = Instant::now();
+    let header_timeout = Duration::from_secs(cfg.socket_timeout_secs.min(5).max(1));
     let timeout = Duration::from_secs(cfg.socket_timeout_secs);
-    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(header_timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
     let socket_ip = stream.peer_addr().ok().map(|a| a.ip());
@@ -715,12 +781,17 @@ pub(crate) fn handle_connection(
     let query = parse_query_params(raw_target);
 
     let mut content_length: usize = 0;
+    let mut seen_content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut user_agent = String::new();
     let mut if_none_match = String::new();
     let mut range_header: Option<String> = None;
     let mut auth_header: Option<String> = None;
     let mut cookie_header: Option<String> = None;
+    let mut content_type_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
+    let mut referer_header: Option<String> = None;
+    let mut sec_fetch_site_header: Option<String> = None;
     let mut host_header: Option<String> = None;
     let mut xff_header: Option<String> = None;
     let mut x_real_ip_header: Option<String> = None;
@@ -748,7 +819,18 @@ pub(crate) fn handle_connection(
         if let Some((k, v)) = trimmed.split_once(':') {
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                let Ok(parsed) = val.parse::<usize>() else {
+                    return write_text(&mut stream, 400, "text/plain; charset=utf-8", "400 Bad Request: invalid Content-Length", true, None);
+                };
+                if let Some(prev) = seen_content_length {
+                    if prev != parsed {
+                        return write_text(&mut stream, 400, "text/plain; charset=utf-8", "400 Bad Request: conflicting Content-Length headers", true, None);
+                    }
+                }
+                seen_content_length = Some(parsed);
+                content_length = parsed;
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
             } else if k.eq_ignore_ascii_case("range") {
                 range_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("user-agent") {
@@ -759,8 +841,14 @@ pub(crate) fn handle_connection(
                 auth_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("cookie") {
                 cookie_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("referer") {
+                referer_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("host") {
                 host_header = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("x-forwarded-for") {
@@ -776,6 +864,14 @@ pub(crate) fn handle_connection(
             }
         }
     }
+
+    if has_transfer_encoding {
+        if seen_content_length.is_some() {
+            return write_text(&mut stream, 400, "text/plain; charset=utf-8", "400 Bad Request: Content-Length and Transfer-Encoding cannot coexist", true, None);
+        }
+        return write_text(&mut stream, 501, "text/plain; charset=utf-8", "501 Not Implemented: Transfer-Encoding is not supported", true, None);
+    }
+    let _ = stream.set_read_timeout(Some(timeout));
 
     if cfg.trusted_proxies.is_empty()
         && (cf_connecting_ip_header.is_some()
@@ -798,7 +894,18 @@ pub(crate) fn handle_connection(
     // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
     if method == "GET" && (path == "/admin" || path == "/admin/") {
         let html = load_admin_asset(cfg, "index.html", EMBED_ADMIN_HTML);
-        return write_text(&mut stream, 200, "text/html; charset=utf-8", &html, true, None);
+        let admin_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n";
+        return write_bytes_with_headers(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            true,
+            None,
+            None,
+            None,
+            Some(admin_headers),
+        );
     }
     if method == "GET" && path == "/admin/app.js" {
         let js = load_admin_asset(cfg, "app.js", EMBED_ADMIN_JS);
@@ -844,6 +951,15 @@ pub(crate) fn handle_connection(
         let id = path.trim_start_matches("/media/");
         return match storage.open_media_file(id) {
             Ok(Some((asset, mut file, total))) => {
+                let is_inline_safe = asset.mime.starts_with("image/")
+                    || asset.mime.starts_with("audio/")
+                    || asset.mime.starts_with("video/");
+                let disp_hdr = if is_inline_safe {
+                    ""
+                } else {
+                    "Content-Disposition: attachment\r\n"
+                };
+                let media_sec_hdr = "Content-Security-Policy: sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'none'; script-src 'none'\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n";
                 if let Some(ref rng) = range_header {
                     let parsed_range = rng.trim().strip_prefix("bytes=").and_then(|spec| {
                         let first = spec.split(',').next()?.trim();
@@ -880,7 +996,7 @@ pub(crate) fn handle_connection(
                             let slice_len = end - start + 1;
                             if file.seek(SeekFrom::Start(start)).is_ok() {
                                 let hdr = format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {slice_len}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {slice_len}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\n{media_sec_hdr}{disp_hdr}Connection: close\r\n\r\n",
                                     asset.mime
                                 );
                                 stream.write_all(hdr.as_bytes())?;
@@ -900,7 +1016,7 @@ pub(crate) fn handle_connection(
                 }
                 let etag = format!("W/\"{}-{}-{}\"", asset.id, total, asset.created_at_epoch_sec);
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nETag: {etag}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nETag: {etag}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\n{media_sec_hdr}{disp_hdr}Connection: close\r\n\r\n",
                     asset.mime
                 );
                 stream.write_all(hdr.as_bytes())?;
@@ -942,7 +1058,16 @@ pub(crate) fn handle_connection(
             stream.write_all(payload.as_bytes())?;
             return stream.flush();
         }
-        if !is_same_origin_csrf_safe(origin_header.as_deref(), host_header.as_deref()) {
+        let mcp_cookie_auth =
+            extract_cookie(cookie_header.as_deref(), SESSION_COOKIE_NAME).is_some()
+                && auth_header.is_none();
+        if !is_same_origin_csrf_safe_ext(
+            origin_header.as_deref(),
+            referer_header.as_deref(),
+            sec_fetch_site_header.as_deref(),
+            host_header.as_deref(),
+            mcp_cookie_auth,
+        ) {
             let payload = json!({
                 "jsonrpc": "2.0",
                 "id": null,
@@ -988,7 +1113,17 @@ pub(crate) fn handle_connection(
             _ => {}
         }
 
-        let mcp_body_cap: usize = 256 * 1024;
+        let mcp_body_cap: usize = match &identity {
+            AuthIdentity::EnvMasterToken => 8 * 1024 * 1024,
+            AuthIdentity::AdminSession(u) if u.role == "super_admin" => 8 * 1024 * 1024,
+            AuthIdentity::ScopedToken(t)
+                if t.scope == "full_access"
+                    || t.permissions.iter().any(|p| p == "settings:write") =>
+            {
+                8 * 1024 * 1024
+            }
+            _ => 256 * 1024,
+        };
         if content_length > mcp_body_cap {
             let payload = json!({
                 "jsonrpc": "2.0",
@@ -1035,7 +1170,19 @@ pub(crate) fn handle_connection(
                     "/api/v1/auth/setup" | "/api/v1/auth/login" | "/api/v1/auth/logout"
                 ));
         let is_write = matches!(method, "POST" | "PUT" | "DELETE");
-        if is_write && !is_public_form && !is_same_origin_csrf_safe(origin_header.as_deref(), host_header.as_deref()) {
+        let has_session_cookie =
+            extract_cookie(cookie_header.as_deref(), SESSION_COOKIE_NAME).is_some()
+                && auth_header.is_none();
+        if is_write
+            && !is_public_form
+            && !is_same_origin_csrf_safe_ext(
+                origin_header.as_deref(),
+                referer_header.as_deref(),
+                sec_fetch_site_header.as_deref(),
+                host_header.as_deref(),
+                has_session_cookie,
+            )
+        {
             let payload = json!({ "status": "error", "error": "Forbidden: cross-origin write blocked (CSRF guard)" }).to_string();
             return write_text(&mut stream, 403, "application/json; charset=utf-8", &payload, true, None);
         }
@@ -1046,6 +1193,20 @@ pub(crate) fn handle_connection(
             auth_header.as_deref(),
             cookie_header.as_deref(),
         );
+        if !is_public_auth
+            && auth_header
+                .as_deref()
+                .map(|h| !h.trim().is_empty())
+                .unwrap_or(false)
+            && matches!(identity, AuthIdentity::Anonymous)
+        {
+            let payload = json!({
+                "status": "error",
+                "error": "Unauthorized: invalid or revoked Authorization token"
+            })
+            .to_string();
+            return write_text(&mut stream, 401, "application/json; charset=utf-8", &payload, true, None);
+        }
         let has_admin = storage.has_admin_users().unwrap_or(false);
         let auth_enforced = has_admin || cfg.api_token.is_some() || cfg.is_prod;
 
@@ -1112,6 +1273,8 @@ pub(crate) fn handle_connection(
         // Enforce strict body cap AFTER auth/CSRF checks (prevents unauthenticated memory exhaustion)
         let body_cap: usize = if path.starts_with("/api/v1/media") {
             70 * 1024 * 1024 // Accommodates 50 MB Base64-encoded video uploads
+        } else if path.starts_with("/api/v1/migrate/") {
+            32 * 1024 * 1024 // Accommodates large WXR XML / Ghost JSON / CSV migration exports
         } else if is_public_auth || is_public_form {
             256 * 1024 // 256 KB cap for unauthenticated auth/form endpoints
         } else {
@@ -1134,6 +1297,10 @@ pub(crate) fn handle_connection(
             let ai_sock_timeout = Duration::from_secs(cfg.tts_timeout_secs.max(cfg.ai_timeout_secs) + 10);
             let _ = stream.set_read_timeout(Some(ai_sock_timeout));
             let _ = stream.set_write_timeout(Some(ai_sock_timeout));
+        } else if path.starts_with("/api/v1/migrate/") {
+            let mig_timeout = Duration::from_secs(120);
+            let _ = stream.set_read_timeout(Some(mig_timeout));
+            let _ = stream.set_write_timeout(Some(mig_timeout));
         }
 
         return handle_api(
@@ -1145,6 +1312,7 @@ pub(crate) fn handle_connection(
             storage,
             &identity,
             cookie_header.as_deref(),
+            content_type_header.as_deref(),
             &peer_ip,
             &mut stream,
         );
@@ -1161,10 +1329,15 @@ pub(crate) fn handle_connection(
         }
     }
     if method == "GET" && path == "/robots.txt" {
-        let robots = format!(
-            "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: {}/sitemap.xml\n",
-            cfg.site_url.trim_end_matches('/')
-        );
+        let layout = storage.get_site_layout().unwrap_or_default();
+        let robots = if !layout.custom_robots_txt.trim().is_empty() {
+            layout.custom_robots_txt
+        } else {
+            format!(
+                "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: {}/sitemap.xml\n",
+                cfg.site_url.trim_end_matches('/')
+            )
+        };
         return write_cached_text(&mut stream, "text/plain; charset=utf-8", &robots, &if_none_match, false);
     }
     if method == "GET" && path == "/sitemap.xml" {
@@ -1176,6 +1349,16 @@ pub(crate) fn handle_connection(
         let entries = storage.list_entries().unwrap_or_default();
         let txt = render_llms_txt(&cfg.site_url, &cfg.site_name, &entries);
         return write_cached_text(&mut stream, "text/markdown; charset=utf-8", &txt, &if_none_match, false);
+    }
+    if method == "GET" && path == "/llms-full.txt" {
+        let entries = storage.list_entries().unwrap_or_default();
+        let txt = render_llms_full_txt(&cfg.site_url, &cfg.site_name, &entries);
+        return write_cached_text(&mut stream, "text/markdown; charset=utf-8", &txt, &if_none_match, false);
+    }
+    if matches!(method, "GET" | "HEAD") && path == "/llms-txt" {
+        let hdr = "HTTP/1.1 301 Moved Permanently\r\nLocation: /llms.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+        return stream.flush();
     }
     if method == "GET" && path == "/rss.xml" {
         let entries = storage.list_entries().unwrap_or_default();
@@ -1243,7 +1426,11 @@ pub(crate) fn handle_connection(
                 let schemas = storage.list_schemas().unwrap_or_default();
                 let custom_page_tpls = storage.list_page_templates().unwrap_or_default();
                 let eff_tpl = resolve_effective_template(&entry, &schemas, &custom_page_tpls);
-                let html = render_document_html_with_template(
+                let submitted_form = query
+                    .get("submitted")
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                let html = render_document_html_with_template_and_state(
                     &cfg.site_url,
                     &cfg.site_name,
                     &entry,
@@ -1253,15 +1440,69 @@ pub(crate) fn handle_connection(
                     &all_entries,
                     &shell,
                     &eff_tpl,
+                    submitted_form,
                 );
                 response_bytes = html.len() as u64;
-                write_cached_text(&mut stream, "text/html; charset=utf-8", &html, &if_none_match, false)
+                if submitted_form.is_some() {
+                    write_bytes_with_headers(
+                        &mut stream,
+                        200,
+                        "text/html; charset=utf-8",
+                        html.as_bytes(),
+                        false,
+                        Some("no-store"),
+                        None,
+                        None,
+                        None,
+                    )
+                } else {
+                    write_cached_text(&mut stream, "text/html; charset=utf-8", &html, &if_none_match, false)
+                }
             }
         }
         _ => {
-            status_code = 404;
-            response_bytes = 13;
-            write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Not Found", true, None)
+            let mut auto_redirect: Option<String> = None;
+            if matches!(method, "GET" | "HEAD") {
+                if path != "/index.md" && path.ends_with("/index.md") {
+                    let stripped = path.trim_end_matches("/index.md");
+                    if !stripped.is_empty() && !stripped.contains('\r') && !stripped.contains('\n') {
+                        if let Ok(Some(e)) = storage.get_entry_by_slug(stripped) {
+                            if e.status == EntryStatus::Published {
+                                auto_redirect = Some(format!("{stripped}.md"));
+                            }
+                        }
+                    }
+                } else if path.len() > 1 && path.ends_with('/') {
+                    let trimmed = path.trim_end_matches('/');
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("//")
+                        && !trimmed.contains('\r')
+                        && !trimmed.contains('\n')
+                    {
+                        if let Ok(Some(e)) = storage.get_entry_by_slug(trimmed) {
+                            if e.status == EntryStatus::Published {
+                                auto_redirect = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(target_loc) = auto_redirect {
+                let safe_loc: String = target_loc
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                status_code = 301;
+                response_bytes = 0;
+                let hdr = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {safe_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(hdr.as_bytes()).and_then(|_| stream.flush())
+            } else {
+                status_code = 404;
+                response_bytes = 13;
+                write_text(&mut stream, 404, "text/plain; charset=utf-8", "404 Not Found", true, None)
+            }
         }
     };
 
@@ -1317,6 +1558,7 @@ fn handle_api(
     storage: Arc<CmsStorage>,
     identity: &AuthIdentity,
     cookie_header: Option<&str>,
+    content_type_header: Option<&str>,
     peer_ip: &str,
     stream: &mut TcpStream,
 ) -> Result<(), std::io::Error> {
@@ -1503,7 +1745,19 @@ fn handle_api(
             let cur = v.get("current_password").and_then(|s| s.as_str()).unwrap_or("");
             let next = v.get("new_password").and_then(|s| s.as_str()).unwrap_or("");
             match storage.change_admin_password(&user.email, cur, next) {
-                Ok(_) => write_text(stream, 200, "application/json; charset=utf-8", r#"{"status":"ok","password_updated":true}"#, true, None),
+                Ok(_) => {
+                    let keep_hash = extract_cookie(cookie_header, SESSION_COOKIE_NAME)
+                        .map(|t| crate::crypto::sha256_hex(t.as_bytes()));
+                    let _ = storage.revoke_sessions_for_email(&user.email, keep_hash.as_deref());
+                    log_audit(
+                        &storage,
+                        identity,
+                        "auth.password_change",
+                        &user.email,
+                        "other_sessions_revoked",
+                    );
+                    write_text(stream, 200, "application/json; charset=utf-8", r#"{"status":"ok","password_updated":true}"#, true, None)
+                }
                 Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             }
         }
@@ -1941,6 +2195,74 @@ fn handle_api(
                 Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             }
         }
+        ("POST", "/api/v1/migrate/preview") => {
+            match serde_json::from_slice::<crate::migrate::runner::MigrationRequest>(body) {
+                Ok(req) => match crate::migrate::runner::run_migration_preview(&req, cfg, &storage) {
+                    Ok(resp) => {
+                        let payload = json!({
+                            "status": "ok",
+                            "preview": resp.preview,
+                            "skipped_items": resp.skipped_items,
+                            "detected_headers": resp.detected_headers,
+                            "effective_mapping": resp.effective_mapping
+                        })
+                        .to_string();
+                        write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
+                    }
+                    Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+                },
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid migration request JSON: {e}") }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/migrate/commit") => {
+            match serde_json::from_slice::<crate::migrate::runner::MigrationRequest>(body) {
+                Ok(req) => {
+                    let actor = match identity {
+                        AuthIdentity::AdminSession(u) => u.email.clone(),
+                        AuthIdentity::ScopedToken(t) => format!("token:{}", t.name),
+                        AuthIdentity::EnvMasterToken => "master_token".to_string(),
+                        _ => "admin".to_string(),
+                    };
+                    match crate::migrate::runner::run_migration_commit(&req, cfg, &storage, &actor) {
+                        Ok(report) => {
+                            log_audit(
+                                &storage,
+                                identity,
+                                "migrate.commit",
+                                &report.snapshot_id,
+                                &format!(
+                                    "source={:?}, created={}, overwritten={}, renamed={}, redirects={}",
+                                    report.source, report.created, report.overwritten, report.renamed, report.redirects_created
+                                ),
+                            );
+                            write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "report": report }).to_string(), true, None)
+                        }
+                        Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+                    }
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid migration request JSON: {e}") }).to_string(), true, None),
+            }
+        }
+        ("POST", "/api/v1/migrate/rollback") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let snap_id = v.get("snapshot_id").and_then(|s| s.as_str()).unwrap_or("").trim();
+            match crate::migrate::runner::run_migration_rollback(&cfg.data_dir, &storage, snap_id) {
+                Ok(rb) => {
+                    log_audit(
+                        &storage,
+                        identity,
+                        "migrate.rollback",
+                        &rb.snapshot_id,
+                        &format!(
+                            "removed_entries={}, removed_redirects={}, restored_entries={}",
+                            rb.removed_entries, rb.removed_redirects, rb.restored_entries
+                        ),
+                    );
+                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "rollback": rb }).to_string(), true, None)
+                }
+                Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
+            }
+        }
         ("POST", "/api/v1/system/upgrades/rollback") => {
             let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             let snap_id = v.get("snapshot_id").and_then(|s| s.as_str()).unwrap_or("").trim();
@@ -2056,6 +2378,9 @@ fn handle_api(
             write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None)
         }
         ("GET", "/api/v1/entries") => {
+            let auth_enforced =
+                cfg.is_prod || cfg.api_token.is_some() || storage.has_admin_users().unwrap_or(false);
+            let hide_unpublished = matches!(identity, AuthIdentity::Anonymous) && auth_enforced;
             let strip_private = matches!(identity, AuthIdentity::Anonymous)
                 || matches!(identity, AuthIdentity::ScopedToken(t) if t.scope != "full_access");
             let schemas = if strip_private {
@@ -2066,6 +2391,13 @@ fn handle_api(
             if let Some(slug) = query.get("slug") {
                 match storage.get_entry_by_slug(slug) {
                     Ok(Some(mut entry)) => {
+                        if hide_unpublished && entry.status != EntryStatus::Published {
+                            return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Entry not found"}"#, true, None);
+                        }
+                        if hide_unpublished {
+                            entry.review_stage = None;
+                            entry.review_note = None;
+                        }
                         if strip_private {
                             if let Some(sc) = schemas.iter().find(|s| s.id == entry.collection) {
                                 strip_private_fields(&mut entry, sc);
@@ -2111,6 +2443,7 @@ fn handle_api(
                                             let mut resolved: Vec<ContentEntry> = slugs
                                                 .iter()
                                                 .filter_map(|sl| all_entries.iter().find(|e| &e.slug == sl).cloned())
+                                                .filter(|e| !hide_unpublished || e.status == EntryStatus::Published)
                                                 .collect();
                                             if strip_private {
                                                 for r in &mut resolved {
@@ -2145,6 +2478,13 @@ fn handle_api(
                 }
             } else {
                 let mut entries = storage.list_entries().unwrap_or_default();
+                if hide_unpublished {
+                    entries.retain(|e| e.status == EntryStatus::Published);
+                    for entry in &mut entries {
+                        entry.review_stage = None;
+                        entry.review_note = None;
+                    }
+                }
                 if strip_private && !schemas.is_empty() {
                     for entry in &mut entries {
                         if let Some(sc) = schemas.iter().find(|s| s.id == entry.collection) {
@@ -2202,15 +2542,41 @@ fn handle_api(
                     entry.updated_at = now.clone();
                 }
                 if let AuthIdentity::AdminSession(u) = identity {
-                    if u.role == "author" && entry.status == EntryStatus::Published {
-                        return write_text(
-                            stream,
-                            403,
-                            "application/json; charset=utf-8",
-                            r#"{"status":"error","error":"Forbidden: Authors can only save Draft entries. An Editor or Super Admin must publish."}"#,
-                            true,
-                            None,
-                        );
+                    if u.role == "author" {
+                        if entry.status == EntryStatus::Published {
+                            return write_text(
+                                stream,
+                                403,
+                                "application/json; charset=utf-8",
+                                r#"{"status":"error","error":"Forbidden: Authors can only save Draft entries. An Editor or Super Admin must publish."}"#,
+                                true,
+                                None,
+                            );
+                        }
+                        if existing.as_ref().map(|e| e.status == EntryStatus::Published).unwrap_or(false) {
+                            return write_text(
+                                stream,
+                                403,
+                                "application/json; charset=utf-8",
+                                r#"{"status":"error","error":"Forbidden: Authors cannot overwrite or unpublish an already-published page."}"#,
+                                true,
+                                None,
+                            );
+                        }
+                        let pub_changed = entry.publish_at != existing.as_ref().and_then(|e| e.publish_at.clone());
+                        let unpub_changed = entry.unpublish_at != existing.as_ref().and_then(|e| e.unpublish_at.clone());
+                        if (entry.publish_at.is_some() && pub_changed)
+                            || (entry.unpublish_at.is_some() && unpub_changed)
+                        {
+                            return write_text(
+                                stream,
+                                403,
+                                "application/json; charset=utf-8",
+                                r#"{"status":"error","error":"Forbidden: Authors cannot schedule publish_at/unpublish_at."}"#,
+                                true,
+                                None,
+                            );
+                        }
                     }
                 }
                 if let Err(errs) = validate_entry(&entry) {
@@ -2343,6 +2709,13 @@ fn handle_api(
                     skipped += 1;
                 }
             }
+            log_audit(
+                &storage,
+                identity,
+                "entry.bulk",
+                action,
+                &format!("affected={affected} skipped={skipped}"),
+            );
             write_text(
                 stream,
                 200,
@@ -2368,8 +2741,12 @@ fn handle_api(
             let old_slug = v.get("old_slug").and_then(|s| s.as_str()).unwrap_or("").trim();
             let new_slug = v.get("new_slug").and_then(|s| s.as_str()).unwrap_or("").trim();
             let create_redirect = v.get("create_redirect").and_then(|b| b.as_bool()).unwrap_or(true);
-            if old_slug.is_empty() || old_slug == "/" || !new_slug.starts_with('/') || new_slug.starts_with("//") || old_slug == new_slug {
+            let overwrite = v.get("overwrite").and_then(|b| b.as_bool()).unwrap_or(false);
+            if old_slug.is_empty() || old_slug == "/" || new_slug == "/" || !new_slug.starts_with('/') || new_slug.starts_with("//") || old_slug == new_slug {
                 return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid old_slug or new_slug for rename"}"#, true, None);
+            }
+            if !overwrite && storage.get_entry_by_slug(new_slug).ok().flatten().is_some() {
+                return write_text(stream, 409, "application/json; charset=utf-8", r#"{"status":"error","error":"Destination slug already exists. Choose a different slug or pass overwrite=true."}"#, true, None);
             }
             let Ok(Some(mut entry)) = storage.get_entry_by_slug(old_slug) else {
                 return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Source entry not found"}"#, true, None);
@@ -2394,6 +2771,13 @@ fn handle_api(
                     redirect_created = true;
                 }
             }
+            log_audit(
+                &storage,
+                identity,
+                "entry.rename",
+                new_slug,
+                &format!("from={old_slug} redirect={redirect_created}"),
+            );
             let payload = json!({
                 "status": "ok",
                 "old_slug": old_slug,
@@ -2460,7 +2844,11 @@ fn handle_api(
             Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": format!("Invalid redirect JSON: {e}") }).to_string(), true, None),
         },
         ("DELETE", "/api/v1/redirects") => {
-            let from = query.get("from").map(|s| s.as_str()).unwrap_or("");
+            let from = query
+                .get("from")
+                .or_else(|| query.get("from_path"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
             let deleted = storage.delete_redirect(from).unwrap_or(false);
             write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "deleted": deleted }).to_string(), true, None)
         }
@@ -2780,7 +3168,8 @@ fn handle_api(
         ("GET", "/api/v1/seo/setup-snippets") => {
             let base = cfg.site_url.trim_end_matches('/');
             let vps_snippet = format!(
-                "# Set on your VPS or Docker container to stream Nginx/Caddy/Apache logs automatically\nZEEML_CMS_ACCESS_LOG=/var/log/nginx/access.log\nZEEML_CMS_ACCESS_LOG_POLL_SECS=15\nZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1\nZEEML_CMS_BOT_IP_SYNC=1\n\n# Docker read-only log mount example:\ndocker run -d --name zeeml-cms \\\n  -p 127.0.0.1:5090:5090 \\\n  -v zeeml_cms_data:/data \\\n  -v /var/log/nginx/access.log:/logs/access.log:ro \\\n  -e ZEEML_CMS_ACCESS_LOG=/logs/access.log \\\n  -e ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \\\n  -e ZEEML_CMS_SITE_URL={base} \\\n  ghcr.io/zee-ml/zeeml-cms:v1.2.0"
+                "# Set on your VPS or Docker container to stream Nginx/Caddy/Apache logs automatically\nZEEML_CMS_ACCESS_LOG=/var/log/nginx/access.log\nZEEML_CMS_ACCESS_LOG_POLL_SECS=15\nZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1\nZEEML_CMS_BOT_IP_SYNC=1\n\n# Docker read-only log mount example:\ndocker run -d --name zeeml-cms \\\n  -p 127.0.0.1:5090:5090 \\\n  -v zeeml_cms_data:/data \\\n  -v /var/log/nginx/access.log:/logs/access.log:ro \\\n  -e ZEEML_CMS_ACCESS_LOG=/logs/access.log \\\n  -e ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \\\n  -e ZEEML_CMS_SITE_URL={base} \\\n  ghcr.io/zee-ml/zeeml-cms:v{}",
+                env!("CARGO_PKG_VERSION")
             );
             let cf_worker = format!(
                 "// Cloudflare Worker (Free Plan) — forwards bot-only edge HIT & MISS logs\n// Set secrets: CMS_URL={base}  CMS_SEO_TOKEN=<seo:ingest token>\nconst BOT_RE = /(googlebot|google-inspectiontool|googleother|adsbot-google|bingbot|adidxbot|applebot|duckduckbot|yandexbot|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|perplexity-user|meta-externalagent|meta-externalfetcher)/i;\n\nexport default {{\n  async fetch(request, env, ctx) {{\n    const start = Date.now();\n    const res = await fetch(request);\n    const ua = request.headers.get('user-agent') || '';\n    if (BOT_RE.test(ua)) {{\n      const url = new URL(request.url);\n      const event = {{\n        ip: request.headers.get('cf-connecting-ip') || '',\n        user_agent: ua,\n        path: url.pathname,\n        method: request.method,\n        status: res.status,\n        bytes_sent: Number(res.headers.get('content-length') || 0),\n        ttfb_ms: Date.now() - start,\n        cache_status: res.headers.get('cf-cache-status') || 'DYNAMIC',\n        source: 'cloudflare_worker',\n        ts_epoch_sec: Math.floor(Date.now() / 1000)\n      }};\n      ctx.waitUntil(fetch(`${{env.CMS_URL}}/api/v1/seo/logs/ingest`, {{\n        method: 'POST',\n        headers: {{ 'Content-Type': 'application/json', 'Authorization': `Bearer ${{env.CMS_SEO_TOKEN}}` }},\n        body: JSON.stringify({{ events: [event] }})\n      }}).catch(() => {{}}));\n    }}\n    return res;\n  }}\n}};"
@@ -2926,17 +3315,62 @@ fn handle_api(
             )
         }
         ("POST", "/api/v1/forms/submit") => {
-            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-            // Honeypot spam trap: silently drop if hidden `_hp` field is non-empty
-            if v.get("_hp").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if let Some(retry_after) = form_limiter().check_and_record(peer_ip) {
+                let body_429 = json!({
+                    "status": "error",
+                    "error": format!("Too many form submissions. Please retry in {retry_after}s.")
+                })
+                .to_string();
+                let extra = format!("Retry-After: {retry_after}\r\n");
+                return write_bytes_with_headers(
+                    stream,
+                    429,
+                    "application/json; charset=utf-8",
+                    body_429.as_bytes(),
+                    true,
+                    Some("no-store"),
+                    None,
+                    None,
+                    Some(&extra),
+                );
+            }
+            let is_urlencoded = content_type_header
+                .map(|ct| ct.to_ascii_lowercase().contains("application/x-www-form-urlencoded"))
+                .unwrap_or(false);
+            let (form_name, name, email, message, source_slug, hp) = if is_urlencoded {
+                let raw = std::str::from_utf8(body).unwrap_or("");
+                let mut fields: HashMap<String, String> = HashMap::new();
+                for pair in raw.split('&') {
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    fields.insert(percent_decode(k), percent_decode(v));
+                }
+                (
+                    fields.get("form_name").cloned().unwrap_or_else(|| "contact".to_string()),
+                    fields.get("name").cloned().unwrap_or_default(),
+                    fields.get("email").cloned().unwrap_or_default(),
+                    fields.get("message").cloned().unwrap_or_default(),
+                    fields.get("source_slug").cloned().unwrap_or_else(|| "/".to_string()),
+                    fields.get("_hp").cloned().unwrap_or_default(),
+                )
+            } else {
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                (
+                    v.get("form_name").and_then(|s| s.as_str()).unwrap_or("contact").to_string(),
+                    v.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                    v.get("email").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                    v.get("message").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                    v.get("source_slug").and_then(|s| s.as_str()).unwrap_or("/").to_string(),
+                    v.get("_hp").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                )
+            };
+            // Honeypot spam trap: reject if hidden `_hp` field is non-empty
+            if !hp.trim().is_empty() {
                 return write_text(stream, 400, "application/json; charset=utf-8", r#"{"status":"error","error":"Invalid submission"}"#, true, None);
             }
-            let form_name = v.get("form_name").and_then(|s| s.as_str()).unwrap_or("contact");
-            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            let email = v.get("email").and_then(|s| s.as_str()).unwrap_or("");
-            let message = v.get("message").and_then(|s| s.as_str()).unwrap_or("");
-            let source_slug = v.get("source_slug").and_then(|s| s.as_str()).unwrap_or("/");
-            match storage.save_form_submission(form_name, name, email, message, source_slug) {
+            match storage.save_form_submission(&form_name, &name, &email, &message, &source_slug) {
                 Ok(sub) => {
                     dispatch_webhooks_async(
                         Arc::clone(&storage),
@@ -2949,7 +3383,28 @@ fn handle_api(
                             "source_slug": sub.source_slug
                         }),
                     );
-                    write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "submission_id": sub.id }).to_string(), true, None)
+                    if is_urlencoded {
+                        let safe_slug = if source_slug.starts_with('/')
+                            && !source_slug.starts_with("//")
+                            && !source_slug.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\'))
+                        {
+                            source_slug.as_str()
+                        } else {
+                            "/"
+                        };
+                        let safe_form: String = form_name
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .collect();
+                        let safe_form = if safe_form.is_empty() { "contact".to_string() } else { safe_form };
+                        let loc = format!("{safe_slug}?submitted={safe_form}#form-{safe_form}");
+                        let hdr = format!(
+                            "HTTP/1.1 303 See Other\r\nLocation: {loc}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(hdr.as_bytes()).and_then(|_| stream.flush())
+                    } else {
+                        write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "submission_id": sub.id }).to_string(), true, None)
+                    }
                 }
                 Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             }
@@ -3093,6 +3548,31 @@ fn write_bytes_ext(
     etag: Option<&str>,
     set_cookie: Option<&str>,
 ) -> Result<(), std::io::Error> {
+    write_bytes_with_headers(
+        stream,
+        status,
+        content_type,
+        body,
+        noindex,
+        cache_control,
+        etag,
+        set_cookie,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_bytes_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    noindex: bool,
+    cache_control: Option<&str>,
+    etag: Option<&str>,
+    set_cookie: Option<&str>,
+    extra_headers: Option<&str>,
+) -> Result<(), std::io::Error> {
     let reason = match status {
         200 => "OK",
         301 => "Moved Permanently",
@@ -3110,6 +3590,7 @@ fn write_bytes_ext(
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "OK",
     };
@@ -3121,8 +3602,14 @@ fn write_bytes_ext(
     let cc_hdr = cache_control
         .map(|c| format!("Cache-Control: {c}\r\n"))
         .unwrap_or_else(|| "Cache-Control: no-cache\r\n".to_string());
+    let json_sec_hdr = if extra_headers.is_none() && content_type.starts_with("application/json") {
+        "X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+    } else {
+        ""
+    };
+    let extra_hdr = extra_headers.unwrap_or("");
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{robots_hdr}{etag_hdr}{cookie_hdr}{cc_hdr}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{robots_hdr}{etag_hdr}{cookie_hdr}{cc_hdr}X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n{json_sec_hdr}{extra_hdr}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -3372,7 +3859,7 @@ mod security_tests {
     fn http_media_supports_206_partial_and_416_out_of_range() {
         let (cfg, storage, dir) = make_temp_test_env(false, vec![]);
         let asset = storage
-            .save_media("sample.pdf", "application/pdf", "", b"%PDF-1.4\n1")
+            .save_media_in_folder("sample.pdf", "application/pdf", "", "", "/", b"%PDF-1.4\n1")
             .expect("save media");
 
         let req_206 = format!(
@@ -3807,6 +4294,419 @@ mod security_tests {
         );
         let bad_resp = send_raw_http(&cfg, storage, &bad_req);
         assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {bad_resp}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_migrate_preview_commit_rollback_and_rbac() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_, full_tok) = storage
+            .create_api_token("Admin", "Full", "full_access", vec![], None)
+            .expect("create full token");
+        let (_, ro_tok) = storage
+            .create_api_token("Reader", "RO", "read_only", vec![], None)
+            .expect("create ro token");
+
+        let pre_count = storage.list_entries().unwrap().len();
+        let payload = serde_json::json!({
+            "source": "wordpress_wxr",
+            "raw_content": "<rss><channel><item><title>HTTP Migrated</title><link>https://old.example/2024/http-migrated/</link><content:encoded><![CDATA[<p>Migrated via HTTP endpoint cleanly.</p>]]></content:encoded><wp:post_type>post</wp:post_type><wp:status>publish</wp:status><wp:post_name>http-migrated</wp:post_name></item></channel></rss>",
+            "options": { "target_collection": "posts", "status_policy": "draft", "conflict_policy": "skip", "generate_redirects": true }
+        })
+        .to_string();
+
+        // 1. Read-only token denied on preview & commit
+        let ro_req = format!(
+            "POST /api/v1/migrate/preview HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {ro_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let ro_resp = send_raw_http(&cfg, Arc::clone(&storage), &ro_req);
+        assert!(ro_resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {ro_resp}");
+
+        // 2. Author role denied on /api/v1/migrate/commit
+        assert!(!role_allows("author", "POST", "/api/v1/migrate/commit"));
+        assert!(!role_allows("author", "POST", "/api/v1/migrate/preview"));
+        assert!(role_allows("editor", "POST", "/api/v1/migrate/preview"));
+        assert!(role_allows("super_admin", "POST", "/api/v1/migrate/commit"));
+
+        // 3. Preview writes 0 entries
+        let prev_req = format!(
+            "POST /api/v1/migrate/preview HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let prev_resp = send_raw_http(&cfg, Arc::clone(&storage), &prev_req);
+        assert!(prev_resp.starts_with("HTTP/1.1 200 OK"), "got: {prev_resp}");
+        assert!(prev_resp.contains(r#""create_count":1"#), "got: {prev_resp}");
+        assert_eq!(storage.list_entries().unwrap().len(), pre_count);
+
+        // 4. Commit persists entry + redirect and returns snapshot_id
+        let commit_req = format!(
+            "POST /api/v1/migrate/commit HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let commit_resp = send_raw_http(&cfg, Arc::clone(&storage), &commit_req);
+        assert!(commit_resp.starts_with("HTTP/1.1 200 OK"), "got: {commit_resp}");
+        let commit_json: Value = serde_json::from_str(commit_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let snap_id = commit_json["report"]["snapshot_id"].as_str().unwrap().to_string();
+        assert!(storage.get_entry_by_slug("/http-migrated").unwrap().is_some());
+        assert_eq!(storage.list_redirects().unwrap().len(), 1);
+
+        // 5. Rollback deletes imported entry & redirect and keeps pre-existing entries
+        let rb_body = serde_json::json!({ "snapshot_id": snap_id }).to_string();
+        let rb_req = format!(
+            "POST /api/v1/migrate/rollback HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rb_body}",
+            rb_body.len()
+        );
+        let rb_resp = send_raw_http(&cfg, Arc::clone(&storage), &rb_req);
+        assert!(rb_resp.starts_with("HTTP/1.1 200 OK"), "got: {rb_resp}");
+        assert!(storage.get_entry_by_slug("/http-migrated").unwrap().is_none());
+        assert!(storage.list_redirects().unwrap().is_empty());
+        assert_eq!(storage.list_entries().unwrap().len(), pre_count);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_anonymous_get_hides_drafts_and_blocks_sensitive_admin_routes() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let (_, full_tok) = storage
+            .create_api_token("Admin", "Full", "full_access", vec![], None)
+            .expect("create full token");
+
+        // Save a secret draft entry with editorial review_note
+        let draft_body = r#"{"slug":"/secret-draft","status":"draft","review_stage":"in_review","review_note":"Confidential embargo","seo":{"title":"Secret Draft","description":"Unpublished confidential draft entry for security regression test."},"blocks":[]}"#;
+        let save_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft_body}",
+            draft_body.len()
+        );
+        let save_resp = send_raw_http(&cfg, Arc::clone(&storage), &save_req);
+        assert!(save_resp.starts_with("HTTP/1.1 200 OK"), "got: {save_resp}");
+
+        // 1. Anonymous GET /api/v1/entries must NOT expose /secret-draft or review notes
+        let list_req = "GET /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\n\r\n";
+        let list_resp = send_raw_http(&cfg, Arc::clone(&storage), list_req);
+        assert!(list_resp.starts_with("HTTP/1.1 200 OK"), "got: {list_resp}");
+        assert!(!list_resp.contains("/secret-draft"), "draft leaked in list: {list_resp}");
+        assert!(!list_resp.contains("Confidential embargo"), "review_note leaked: {list_resp}");
+
+        // 2. Anonymous GET /api/v1/entries?slug=/secret-draft -> 404
+        let one_req = "GET /api/v1/entries?slug=/secret-draft HTTP/1.1\r\nHost: cms.example.com\r\n\r\n";
+        let one_resp = send_raw_http(&cfg, Arc::clone(&storage), one_req);
+        assert!(one_resp.starts_with("HTTP/1.1 404 Not Found"), "got: {one_resp}");
+
+        // 3. All 4 newly guarded admin GET endpoints return 401 anonymously
+        for path in [
+            "/api/v1/revisions",
+            "/api/v1/integrations",
+            "/api/v1/theme/shell",
+            "/api/v1/seo/setup-snippets",
+        ] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+            let resp = send_raw_http(&cfg, Arc::clone(&storage), &req);
+            assert!(
+                resp.starts_with("HTTP/1.1 401 Unauthorized"),
+                "{path} should be 401 anonymously, got: {resp}"
+            );
+            let auth_req = format!(
+                "GET {path} HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n"
+            );
+            let auth_resp = send_raw_http(&cfg, Arc::clone(&storage), &auth_req);
+            assert!(
+                auth_resp.starts_with("HTTP/1.1 200 OK"),
+                "{path} should be 200 with full_access token, got: {auth_resp}"
+            );
+        }
+
+        // 4. Authenticated GET /api/v1/entries?slug=/secret-draft -> 200 OK
+        let auth_draft = format!(
+            "GET /api/v1/entries?slug=/secret-draft HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n"
+        );
+        let auth_draft_resp = send_raw_http(&cfg, storage, &auth_draft);
+        assert!(auth_draft_resp.starts_with("HTTP/1.1 200 OK"), "got: {auth_draft_resp}");
+        assert!(auth_draft_resp.contains("Confidential embargo"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_adversarial_hardening_framing_headers_rbac_and_limits() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let _owner = storage
+            .create_first_admin("Owner", "owner@zeeml.test", "OwnerPass123!")
+            .expect("create owner");
+        let author = storage
+            .create_admin_user("Writer", "writer@zeeml.test", "WriterPass123!", "author")
+            .expect("create author");
+        let (author_tok, _) = storage.create_session(&author, 3600).expect("author sess");
+        let (_, full_tok) = storage
+            .create_api_token("Full", "Admin", "full_access", vec![], None)
+            .expect("full token");
+
+        // 1. Conflicting Content-Length and CL+TE rejected with 400; standalone TE rejected with 501
+        let dup_cl = "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n{}";
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), dup_cl).starts_with("HTTP/1.1 400"));
+        let cl_te = "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}";
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), cl_te).starts_with("HTTP/1.1 400"));
+        let te_only = "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), te_only).starts_with("HTTP/1.1 501"));
+
+        // 2. /admin emits X-Frame-Options, CSP, and Referrer-Policy
+        let admin_resp = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            "GET /admin HTTP/1.1\r\nHost: cms.example.com\r\n\r\n",
+        );
+        assert!(admin_resp.contains("X-Frame-Options: DENY"));
+        assert!(admin_resp.contains("Content-Security-Policy:"));
+        assert!(admin_resp.contains("Referrer-Policy: strict-origin-when-cross-origin"));
+
+        // 3. /media PDF served with CSP sandbox + Content-Disposition: attachment
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF";
+        let pdf_asset = storage
+            .save_media_in_folder("doc.pdf", "application/pdf", "Doc", "", "/", pdf_bytes)
+            .expect("save pdf");
+        let pdf_resp = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            &format!("GET /media/{} HTTP/1.1\r\nHost: cms.example.com\r\n\r\n", pdf_asset.id),
+        );
+        assert!(pdf_resp.starts_with("HTTP/1.1 200 OK"), "got: {pdf_resp}");
+        assert!(pdf_resp.contains("Content-Security-Policy: sandbox;"));
+        assert!(pdf_resp.contains("Content-Disposition: attachment"));
+
+        // 4. Cookie-authenticated write without Origin/Referer/Sec-Fetch-Site rejected by CSRF guard
+        let draft_body = r#"{"slug":"/author-sched","status":"draft","publish_at":"2020-01-01T00:00:00Z","seo":{"title":"Sched","description":"Attempted author self-publish via scheduler."},"blocks":[]}"#;
+        let csrf_miss = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nCookie: zcms_session={author_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft_body}",
+            draft_body.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &csrf_miss).starts_with("HTTP/1.1 403"));
+
+        // 5. Same-origin Author cannot self-publish via publish_at
+        let author_sched = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nOrigin: https://cms.example.com\r\nCookie: zcms_session={author_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft_body}",
+            draft_body.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &author_sched).starts_with("HTTP/1.1 403"));
+
+        // 6. Rename returns 409 Conflict when destination slug already exists
+        for sl in ["/src-page", "/dst-page"] {
+            let b = format!(r#"{{"slug":"{sl}","status":"published","seo":{{"title":"T","description":"Valid page description for rename conflict check."}},"blocks":[]}}"#);
+            let r = format!(
+                "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            );
+            assert!(send_raw_http(&cfg, Arc::clone(&storage), &r).starts_with("HTTP/1.1 200 OK"));
+        }
+        let ren_body = r#"{"old_slug":"/src-page","new_slug":"/dst-page"}"#;
+        let ren_req = format!(
+            "POST /api/v1/entries/rename HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ren_body}",
+            ren_body.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &ren_req).starts_with("HTTP/1.1 409 Conflict"));
+
+        // 7. Author cannot overwrite already-published page
+        let ov_body = r#"{"slug":"/dst-page","status":"draft","seo":{"title":"Hijack","description":"Attempted author overwrite of live page."},"blocks":[]}"#;
+        let ov_req = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nOrigin: https://cms.example.com\r\nCookie: zcms_session={author_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ov_body}",
+            ov_body.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &ov_req).starts_with("HTTP/1.1 403"));
+
+        // 8. Public forms/submit rate-limits after 10 requests per IP
+        let form_body = r#"{"form_name":"contact","name":"A","email":"a@example.com","message":"hi"}"#;
+        let mut saw_429 = false;
+        for _ in 0..12 {
+            let req = format!(
+                "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{form_body}",
+                form_body.len()
+            );
+            let resp = send_raw_http(&cfg, Arc::clone(&storage), &req);
+            if resp.starts_with("HTTP/1.1 429") {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "expected 429 after burst of public form submissions");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_revoked_bearer_fails_closed_and_redirect_delete_accepts_from_path() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec![]);
+        let _owner = storage
+            .create_first_admin("Owner", "owner@zeeml.test", "OwnerPass123!")
+            .expect("create owner");
+        let (_, full_tok) = storage
+            .create_api_token("Full", "Admin", "full_access", vec![], None)
+            .expect("full token");
+        let (ro_meta, ro_tok) = storage
+            .create_api_token("RO", "Reader", "read_only", vec![], None)
+            .expect("read_only token");
+
+        // 1. Revoked Bearer token gets 401 on GET /api/v1/entries, while anonymous still gets 200
+        assert!(storage.delete_api_token(&ro_meta.id).expect("revoke ro token"));
+        let revoked_req = format!(
+            "GET /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {ro_tok}\r\n\r\n"
+        );
+        let revoked_resp = send_raw_http(&cfg, Arc::clone(&storage), &revoked_req);
+        assert!(revoked_resp.starts_with("HTTP/1.1 401"), "expected 401, got: {revoked_resp}");
+        let anon_req = "GET /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\n\r\n";
+        let anon_resp = send_raw_http(&cfg, Arc::clone(&storage), anon_req);
+        assert!(anon_resp.starts_with("HTTP/1.1 200 OK"), "expected 200, got: {anon_resp}");
+
+        // 2. Setting theme_read: false alias on public-permissions blocks anonymous GET /api/v1/theme
+        let pol_body = r#"{"theme_read":false}"#;
+        let pol_req = format!(
+            "POST /api/v1/settings/public-permissions HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pol_body}",
+            pol_body.len()
+        );
+        let pol_resp = send_raw_http(&cfg, Arc::clone(&storage), &pol_req);
+        assert!(pol_resp.starts_with("HTTP/1.1 200 OK"), "got: {pol_resp}");
+        let theme_anon = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            "GET /api/v1/theme HTTP/1.1\r\nHost: cms.example.com\r\n\r\n",
+        );
+        assert!(theme_anon.starts_with("HTTP/1.1 401"), "expected 401, got: {theme_anon}");
+
+        // 3. DELETE /api/v1/redirects?from_path=/old-r2 deletes redirect so GET /old-r2 -> 404
+        let red_body = r#"{"from_path":"/old-r2","to_path":"/new-r2","status_code":302}"#;
+        let red_create = format!(
+            "POST /api/v1/redirects HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{red_body}",
+            red_body.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &red_create).starts_with("HTTP/1.1 200 OK"));
+        let red_del = format!(
+            "DELETE /api/v1/redirects?from_path=/old-r2 HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\n\r\n"
+        );
+        let del_resp = send_raw_http(&cfg, Arc::clone(&storage), &red_del);
+        assert!(del_resp.starts_with("HTTP/1.1 200 OK"), "got: {del_resp}");
+        assert!(del_resp.contains(r#""deleted":true"#), "expected deleted:true, got: {del_resp}");
+        let old_get = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            "GET /old-r2 HTTP/1.1\r\nHost: cms.example.com\r\n\r\n",
+        );
+        assert!(old_get.starts_with("HTTP/1.1 404"), "expected 404 after delete, got: {old_get}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_v13_form_urlencoded_trailing_slash_llms_full_and_custom_robots() {
+        let (cfg, storage, dir) = make_temp_test_env(true, vec!["127.0.0.1".parse().unwrap()]);
+        let _owner = storage
+            .create_first_admin("Owner", "owner@zeeml.test", "OwnerPass123!")
+            .expect("create owner");
+        let (_, full_tok) = storage
+            .create_api_token("Full", "Admin", "full_access", vec![], None)
+            .expect("full token");
+
+        // 1. Custom robots.txt served verbatim
+        let mut layout = storage.get_site_layout().unwrap_or_default();
+        layout.custom_robots_txt = "User-agent: GPTBot\nAllow: /\nUser-agent: *\nDisallow: /admin\n".to_string();
+        storage.set_site_layout(&layout).expect("save layout");
+        let robots_resp = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            "GET /robots.txt HTTP/1.1\r\nHost: cms.example.com\r\n\r\n",
+        );
+        assert!(robots_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(robots_resp.contains("User-agent: GPTBot"));
+
+        // 2. Publish /guide with ContactForm block & extra_json_ld
+        let entry_body = serde_json::json!({
+            "slug": "/guide",
+            "status": "published",
+            "seo": {
+                "title": "Migration Guide",
+                "description": "Step by step guide for moving your small site cleanly.",
+                "extra_json_ld": { "@type": "Service", "name": "Site Migration" }
+            },
+            "blocks": [
+                {
+                    "type": "contact_form",
+                    "form_name": "sales",
+                    "heading": "Ask Sales",
+                    "description": "Fast replies.",
+                    "submit_label": "Send",
+                    "success_message": "Thanks, sales received it!"
+                }
+            ]
+        })
+        .to_string();
+        let post_entry = format!(
+            "POST /api/v1/entries HTTP/1.1\r\nHost: cms.example.com\r\nAuthorization: Bearer {full_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{entry_body}",
+            entry_body.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &post_entry).starts_with("HTTP/1.1 200 OK"));
+
+        // 3. Trailing slash -> 301 /guide; /guide/index.md -> 301 /guide.md; /llms-txt -> 301 /llms.txt; /llms-full.txt -> 200
+        let ts_resp = send_raw_http(&cfg, Arc::clone(&storage), "GET /guide/ HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+        assert!(ts_resp.starts_with("HTTP/1.1 301"), "got: {ts_resp}");
+        assert!(ts_resp.contains("Location: /guide\r\n"));
+
+        let md_idx = send_raw_http(&cfg, Arc::clone(&storage), "GET /guide/index.md HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+        assert!(md_idx.starts_with("HTTP/1.1 301"), "got: {md_idx}");
+        assert!(md_idx.contains("Location: /guide.md\r\n"));
+
+        let llms_alias = send_raw_http(&cfg, Arc::clone(&storage), "GET /llms-txt HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+        assert!(llms_alias.starts_with("HTTP/1.1 301"));
+        assert!(llms_alias.contains("Location: /llms.txt\r\n"));
+
+        let llms_full = send_raw_http(&cfg, Arc::clone(&storage), "GET /llms-full.txt HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+        assert!(llms_full.starts_with("HTTP/1.1 200 OK"));
+        assert!(llms_full.contains("Migration Guide") && llms_full.contains("Ask Sales"));
+
+        // Explicit redirect on /guide/ takes precedence over auto-301
+        storage
+            .put_redirect(&RedirectRule {
+                from_path: "/guide/".to_string(),
+                to_path: "/custom-guide".to_string(),
+                status_code: 302,
+            })
+            .expect("put redirect");
+        let exp_red = send_raw_http(&cfg, Arc::clone(&storage), "GET /guide/ HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+        assert!(exp_red.starts_with("HTTP/1.1 302"));
+        assert!(exp_red.contains("Location: /custom-guide\r\n"));
+
+        // 4. Native HTML form-urlencoded submit -> 303 + stored submission + confirmation banner + open redirect blocked + honeypot blocked
+        let form_ok = "form_name=sales&name=Ada+Lovelace&email=ada%40example.com&message=Need+migration&source_slug=%2Fguide&_hp=";
+        let req_ok = format!(
+            "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nX-Forwarded-For: 203.0.113.42\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form_ok}",
+            form_ok.len()
+        );
+        let resp_ok = send_raw_http(&cfg, Arc::clone(&storage), &req_ok);
+        assert!(resp_ok.starts_with("HTTP/1.1 303"), "got: {resp_ok}");
+        assert!(resp_ok.contains("Location: /guide?submitted=sales#form-sales\r\n"));
+
+        let page_after = send_raw_http(&cfg, Arc::clone(&storage), "GET /guide?submitted=sales HTTP/1.1\r\nHost: cms.example.com\r\n\r\n");
+        assert!(page_after.starts_with("HTTP/1.1 200 OK"));
+        assert!(page_after.contains("Thanks, sales received it!"));
+        assert!(page_after.contains("Cache-Control: no-store"));
+        assert!(page_after.contains(r#""@type":"Service""#));
+
+        // Open redirect source_slug sanitized back to "/"
+        let form_evil = "form_name=sales&name=Eve&email=eve%40example.com&message=hi&source_slug=%2F%2Fevil.com&_hp=";
+        let req_evil = format!(
+            "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nX-Forwarded-For: 203.0.113.42\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form_evil}",
+            form_evil.len()
+        );
+        let resp_evil = send_raw_http(&cfg, Arc::clone(&storage), &req_evil);
+        assert!(resp_evil.starts_with("HTTP/1.1 303"));
+        assert!(resp_evil.contains("Location: /?submitted=sales#form-sales\r\n"));
+
+        // Honeypot blocked
+        let form_bot = "form_name=sales&name=Bot&email=bot%40example.com&message=spam&source_slug=%2Fguide&_hp=gotcha";
+        let req_bot = format!(
+            "POST /api/v1/forms/submit HTTP/1.1\r\nHost: cms.example.com\r\nX-Forwarded-For: 203.0.113.42\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form_bot}",
+            form_bot.len()
+        );
+        assert!(send_raw_http(&cfg, Arc::clone(&storage), &req_bot).starts_with("HTTP/1.1 400"));
+
+        let subs = storage.list_form_submissions(10).expect("list subs");
+        assert!(subs.iter().any(|s| s.name == "Ada Lovelace" && s.email == "ada@example.com"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

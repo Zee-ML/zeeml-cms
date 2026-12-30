@@ -1,11 +1,14 @@
 # ZeeML CMS
 
-A lightweight (**under 5 MB**, ~3.4–4.5 MB across platforms), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API) with zero external runtime dependencies.
+A lightweight (**under 5 MB** across Linux, macOS, and Windows), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API + Static Site Export) with zero external runtime dependencies.
 
 ## Highlights
-- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.42 MB` macOS ARM64, `3.57 MB` Linux ARM64, `3.58 MB` Windows x64, `4.52 MB` Linux x64 in `v1.2.0`, under `5 MB` across platforms, `417 KB` WebAssembly preview engine).
+- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (under `5 MB` across platforms; historical `v1.2.0` sizes were `3.42 MB` macOS ARM64, `3.57 MB` Linux ARM64, `3.58 MB` Windows x64, `4.52 MB` Linux x64, paired with a `437 KB` WebAssembly preview engine).
+- **Zero-SEO-Loss 5-Source Migration Engine (`v1.3.0`):** Migrate from WordPress WXR XML or live WP REST API, Ghost JSON, Markdown/MDX folders (Hugo, Jekyll, Astro), CSV/JSON (Webflow, Strapi), and `sitemap.xml` crawlers via CLI (`zeeml-cms migrate`), Admin UI (**Migrate Site**), or MCP (`preview_migration`, `commit_migration`). Includes dry-run previews, automatic `301` redirect preservation, SSRF-safe media localization, atomic pre-migration snapshots, and 1-click rollback.
+- **Static Site Exporter for Shared Hosting (`v1.3.0`):** Run `zeeml-cms export --out ./dist [--site-url ...] [--trailing-slash] [--clean]` to export published HTML, Markdown twins (plus `<slug>/index.md` with `--trailing-slash`), `robots.txt`, `sitemap.xml`, `rss.xml`, `llms.txt`, `llms-full.txt`, media files, Apache `.htaccess`, and Cloudflare Pages / Netlify `_redirects` for zero-VPS hosting on Hostinger/cPanel, Cloudflare Pages, Netlify, or GitHub Pages.
+- **Native Zero-JS Forms, SEO Controls & Routing Parity (`v1.3.0`):** 16th typed block (`ContactForm`) with zero-JS `application/x-www-form-urlencoded` submit + `303` confirmation banner (and optional external `action_url` for static hosts), automatic trailing-slash `301` and `/<slug>/index.md` `301`, `/llms-full.txt`, editable `/robots.txt` with one-click AI crawler preset, `64 KB` sanitized CSS cap, and optional validated per-entry `extra_json_ld` (`@graph`).
 - **Automated Live SEO & Crawler Intelligence (`v1.2.0`):** Pure-Rust local access log tailer (`ZEEML_CMS_ACCESS_LOG`) with cursor persistence and `logrotate` recovery, guided **Connect Live Server** wizard (VPS/Docker, free Cloudflare Worker, Next.js/Express SDK) with least-privilege `seo:ingest` tokens, daily official IPv4/IPv6 bot range sync, `CF-Connecting-IP` proxy diagnostics, 30-day SVG crawl trend chart, Search vs. AI split, avg/p95 TTFB, stale published pages, and crawl budget waste breakdown.
-- **Built-In MCP Server (`v1.1.0` / `v1.2.0`):** Zero-dependency Model Context Protocol server embedded directly in the binary (`POST /mcp` Streamable HTTP + `zeeml-cms mcp` stdio bridge, plus offline `--direct` mode). Exposes 15 core tools (17 with optional AI sidecars, including live crawler telemetry via `get_crawler_pulse`) and 3 read-only resources for Claude Code, Cursor, Antigravity, and Codex while enforcing scoped API keys, audit logging, and revision rollback.
+- **Built-In MCP Server (`v1.1.0` / `v1.3.0`):** Zero-dependency Model Context Protocol server embedded directly in the binary (`POST /mcp` Streamable HTTP + `zeeml-cms mcp` stdio bridge, plus offline `--direct` mode). Exposes 17 core tools (19 with optional AI sidecars, including `preview_migration`, `commit_migration`, and live crawler telemetry via `get_crawler_pulse`) and 3 read-only resources for Claude Code, Cursor, Antigravity, and Codex while enforcing scoped API keys, audit logging, and revision rollback.
 - **Strict ID-Only Integrations:** Validated measurement IDs and tokens with zero raw `<script>` injection (`0` bytes emitted when unset) for Google Analytics 4 (`GA4`), Google Tag Manager (`GTM`), Cloudflare Web Analytics, Microsoft Clarity, Plausible, and Umami (with global Do-Not-Track toggle), plus IndexNow (`/<key>.txt`), Bing verification, HMAC-SHA256 webhooks, and pure-Rust TLS SMTP.
 - **Dual-Mode Publishing:** Serves fast SEO-ready HTML pages, Markdown twins (`/<slug>.md`), `/sitemap.xml`, `/rss.xml`, `/llms.txt`, and a full `/api/v1/*` Headless REST API.
 - **Per-Page Layouts & Custom Templates (`v1.0.0`):** 6 built-in layout archetypes (`standard`, `editorial`, `docs-toc`, `brief`, `feature`, `landing`), hero-free native `<h1>` rendering, sticky `"On This Page"` TOC, dynamic `WebPage`/`BlogPosting`/`Article`/`TechArticle` JSON-LD, collection defaults, reusable custom `PageTemplate`s, and Site Health structural monotony advisories.
@@ -19,7 +22,7 @@ A lightweight (**under 5 MB**, ~3.4–4.5 MB across platforms), single-binary, p
 ## Inside the Editor: Real Screenshots & Concrete Examples
 
 ### 1. Creating & Editing Content + Live Preview
-The Page Editor pairs a structured block canvas (`Hero`, `RichText`, `FeatureGrid`, `ComparisonTable`, `PricingTable`, `CodeBlock`, `Callout`, `VideoEmbed`, `ImageGallery`, `FileDownload`, `Faq`, `PostList`, `AudioEmbed`) with an instant side-by-side **Live Page Preview** powered by the `417 KB` WebAssembly renderer. Switch between **Page Preview**, **Plain Text (`.md`)**, and **SEO Check** without saving or reloading.
+The Page Editor pairs a structured block canvas (`Hero`, `RichText`, `FeatureGrid`, `ComparisonTable`, `PricingTable`, `CodeBlock`, `Callout`, `VideoEmbed`, `ImageGallery`, `FileDownload`, `ContactForm`, `Faq`, `PostList`, `AudioEmbed`) with an instant side-by-side **Live Page Preview** powered by the `437 KB` WebAssembly renderer. Switch between **Page Preview**, **Plain Text (`.md`)**, and **SEO Check** without saving or reloading.
 
 ![ZeeML CMS Page Editor and Live Preview](docs/screenshots/editor-live-preview.png)
 
@@ -155,7 +158,7 @@ Eliminate manual access log uploads with four automatic ingestion modes paired w
 - **Built-In Origin Capture:** Captures origin HTML, `.md`, redirect, and `404` bot hits with `CF-Connecting-IP` / `True-Client-IP` proxy resolution and a warning banner when proxy headers arrive without `ZEEML_CMS_TRUSTED_PROXIES`.
 - **VPS / Docker Local Log Tailer (`ZEEML_CMS_ACCESS_LOG`):** Tails Nginx/Apache Combined, Caddy JSON, and Cloudflare NDJSON logs with persisted cursors in `cms_crawl.redb` and automatic `logrotate` truncation/rename recovery.
 - **Free Cloudflare Worker Forwarder:** Generated inside **SEO & Search → Search & AI Visitors → Connect Live Server**, forwarding bot-only edge `HIT` and `MISS` requests asynchronously via `ctx.waitUntil()` using a strictly scoped `seo:ingest` API token.
-- **Headless SDKs & MCP Parity:** Copy-paste Next.js and Express middleware snippets plus the read-only `get_crawler_pulse` MCP tool (`15` core tools total).
+- **Headless SDKs & MCP Parity:** Copy-paste Next.js and Express middleware snippets plus the read-only `get_crawler_pulse` MCP tool (`17` core tools total in `v1.3.0`).
 
 ![ZeeML CMS Automated Live SEO and Crawler Intelligence](docs/screenshots/live-seo-crawler-pulse.png)
 
@@ -175,7 +178,7 @@ docker run -d --name zeeml-cms \
   -e ZEEML_CMS_ACCESS_LOG=/logs/access.log \
   -e ZEEML_CMS_TRUSTED_PROXIES=127.0.0.1,::1 \
   -e ZEEML_CMS_SITE_URL=https://cms.example.com \
-  ghcr.io/zee-ml/zeeml-cms:v1.2.0
+  ghcr.io/zee-ml/zeeml-cms:v1.3.0
 ```
 
 ---
@@ -192,8 +195,14 @@ ZEEML_CMS_ENV=production ZEEML_CMS_HOST=127.0.0.1 ZEEML_CMS_PORT=5090 \
   ZEEML_CMS_SITE_URL=https://cms.example.com \
   ./zeeml-cms start
 
-# Optional: enable built-in access log tailing for automated Live SEO reports (v1.2.0)
+# Optional: enable built-in access log tailing for automated Live SEO reports (v1.2.0+)
 ZEEML_CMS_ACCESS_LOG=/var/log/nginx/access.log ./zeeml-cms start
+
+# Optional: migrate from WordPress, Ghost, Markdown, CSV/JSON, or sitemap.xml (v1.3.0)
+./zeeml-cms migrate --source wordpress --input export.xml --preview
+
+# Optional: export static site for shared hosting / FTP / Cloudflare Pages (v1.3.0)
+./zeeml-cms export --out ./dist --site-url https://yoursite.com --trailing-slash --clean
 
 # Optional: enable Writing & Audio Assistants sidecars (fail-open, env-only URLs)
 ZEEML_AI_URL=http://127.0.0.1:5077 ZEEML_TTS_URL=http://127.0.0.1:5079 ./zeeml-cms start

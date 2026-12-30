@@ -80,6 +80,7 @@ fn block_type_name(b: &Block) -> &'static str {
         Block::VideoEmbed { .. } => "video_embed",
         Block::ImageGallery { .. } => "image_gallery",
         Block::FileDownload { .. } => "file_download",
+        Block::ContactForm { .. } => "contact_form",
     }
 }
 
@@ -414,6 +415,7 @@ mod tests {
                 robots: None,
                 og_image: None,
                 og_image_alt: None,
+                extra_json_ld: None,
             },
             author: None,
             tags: vec![],
