@@ -91,7 +91,7 @@ const releaseObj = {
   target_schema_version: targetSchema,
   security_release: securityRelease,
   highlights: [
-    `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries, under 4 MB)`,
+    `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries, under 5 MB)`,
     'Automated Live SEO & Crawler Intelligence: pure-Rust ZEEML_CMS_ACCESS_LOG tailer (with logrotate recovery), free Cloudflare Worker & headless SDK wizard with scoped seo:ingest tokens, official IPv4/IPv6 bot range sync, and 30-day crawl/TTFB/waste analytics',
     'Built-in zero-dependency MCP server (POST /mcp Streamable HTTP + zeeml-cms mcp stdio bridge, 15 core tools including get_crawler_pulse + 2 optional AI tools)',
     '6 built-in page layout archetypes, custom reusable PageTemplates, and Site Health monotony advisories',

@@ -1,9 +1,9 @@
 # ZeeML CMS
 
-A lightweight (**under 4 MB**, ~3.2–4 MB across platforms), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API) with zero external runtime dependencies.
+A lightweight (**under 5 MB**, ~3.4–4.5 MB across platforms), single-binary, pure-Rust **Dual-Mode Content Management System** (Server-Side Rendered HTML + Headless JSON REST API) with zero external runtime dependencies.
 
 ## Highlights
-- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.82 MB` Windows binary in `v1.2.0`, under `4 MB` across platforms, `417 KB` WebAssembly preview engine).
+- **Single Portable Binary + Embedded Database (`redb`):** No Node.js, PHP, or external SQL server required (`3.42 MB` macOS ARM64, `3.57 MB` Linux ARM64, `3.58 MB` Windows x64, `4.52 MB` Linux x64 in `v1.2.0`, under `5 MB` across platforms, `417 KB` WebAssembly preview engine).
 - **Automated Live SEO & Crawler Intelligence (`v1.2.0`):** Pure-Rust local access log tailer (`ZEEML_CMS_ACCESS_LOG`) with cursor persistence and `logrotate` recovery, guided **Connect Live Server** wizard (VPS/Docker, free Cloudflare Worker, Next.js/Express SDK) with least-privilege `seo:ingest` tokens, daily official IPv4/IPv6 bot range sync, `CF-Connecting-IP` proxy diagnostics, 30-day SVG crawl trend chart, Search vs. AI split, avg/p95 TTFB, stale published pages, and crawl budget waste breakdown.
 - **Built-In MCP Server (`v1.1.0` / `v1.2.0`):** Zero-dependency Model Context Protocol server embedded directly in the binary (`POST /mcp` Streamable HTTP + `zeeml-cms mcp` stdio bridge, plus offline `--direct` mode). Exposes 15 core tools (17 with optional AI sidecars, including live crawler telemetry via `get_crawler_pulse`) and 3 read-only resources for Claude Code, Cursor, Antigravity, and Codex while enforcing scoped API keys, audit logging, and revision rollback.
 - **Strict ID-Only Integrations:** Validated measurement IDs and tokens with zero raw `<script>` injection (`0` bytes emitted when unset) for Google Analytics 4 (`GA4`), Google Tag Manager (`GTM`), Cloudflare Web Analytics, Microsoft Clarity, Plausible, and Umami (with global Do-Not-Track toggle), plus IndexNow (`/<key>.txt`), Bing verification, HMAC-SHA256 webhooks, and pure-Rust TLS SMTP.
@@ -31,7 +31,7 @@ The Page Editor pairs a structured block canvas (`Hero`, `RichText`, `FeatureGri
   "status": "published",
   "template_id": "editorial",
   "seo": {
-    "title": "Why We Built an Under-4 MB Rust CMS",
+    "title": "Why We Built an Under-5 MB Rust CMS",
     "description": "How one portable binary replaces 77,000 npm files with embedded redb storage and dual HTML plus JSON output.",
     "canonical_path": "/guides/rust-cms"
   },

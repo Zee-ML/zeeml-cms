@@ -61,7 +61,7 @@
 - Verify release binary passes:
   - `0` occurrences of `D:\zeeml`, personal paths, server IPs, API tokens, or external personal project names.
   - `cms` remains excluded in `D:\zeeml\scripts\deploy_live_hardened.js` (`PROTECTED_PATTERNS`) so CMS code/data never leaks into the main `zeeml.com` web app deployment.
-  - Binary size stays `<= 20 MB` (currently `3.19 MB` on Windows, under `4 MB` across platforms, pure Rust, zero C FFI).
+  - Binary size stays `<= 20 MB` (3.42–4.52 MB across platforms in `v1.2.0`, under `5 MB`, pure Rust, zero C FFI).
 
 ### G8. Wrapper & Registry Integrity (`npm` / `PyPI` / `Docker` / `VSX`)
 - All thin installers (`npx zeeml-cms`, `pip install zeeml-cms`, `Dockerfile`) must:
@@ -81,5 +81,5 @@
 | **G4** | 4-platform release binaries + SHA-256 verified via GitHub Actions CI + R2 | **DONE** (`windows-x86_64`, `linux-x86_64`, `linux-aarch64`, `macos-arm64`) |
 | **G5** | Staging upgrade + rollback + Docker boot-time auto-migration tests | **DONE** (`65/65` Rust tests passing, `0` warnings) |
 | **G6** | Production fail-closed auth + brute-force limiter + `seo:ingest` RBAC + MCP | **DONE** (`65/65` tests, `0` warnings) |
-| **G7** | Deploy isolation (`PROTECTED_PATTERNS`) + `3.82 MB` pure-Rust binary (Live SEO + MCP) | **DONE** (`0` forbidden strings) |
+| **G7** | Deploy isolation (`PROTECTED_PATTERNS`) + `3.42–4.52 MB` pure-Rust binaries (`3.58 MB` Windows, `4.52 MB` Linux x64) | **DONE** (`0` forbidden strings) |
 | **G8** | Official `Dockerfile` (`ZEEML_CMS_CONTAINER=1`) + thin wrappers (`npx`/`pip`/`VSX`) | **Dockerfile DONE**; `npx`/`pip`/`VSX` Phase 3 |
