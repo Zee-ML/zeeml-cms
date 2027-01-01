@@ -92,6 +92,7 @@ const releaseObj = {
   security_release: securityRelease,
   highlights: [
     `ZeeML CMS v${version} (${Object.keys(artifacts).length} signed platform binaries, under 5 MB)`,
+    'Blocks double-upgrades while a swapped binary awaits restart (protecting rollback snapshots and Windows .exe.old locks) and automatically cleans pending.json plus old staged binaries after activation',
     'Graceful 1-click server self-restart after binary upgrades (with automatic .exe.old cleanup), loopback open dev mode admin GET access, honest 401 upgrade status badge, CLI --version/--help flags, and Google Fonts CSP fix for /admin',
     'Zero-SEO-Loss 5-Source Migration Engine: WordPress XML/REST API, Ghost JSON, Markdown/MDX, CSV/JSON, and sitemap.xml with dry-run preview, 301 redirect preservation, SSRF-safe media downloads, and 1-click snapshot rollback',
     'Static Site Exporter (zeeml-cms export) for shared hosting/FTP/Pages with HTML, .md twins, discovery feeds, media streaming, Apache .htaccess, and Cloudflare/Netlify _redirects',

@@ -140,6 +140,14 @@ pub struct UpgradeSnapshotMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingUpgrade {
+    pub snapshot_id: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub staged_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyUpgradeResult {
     pub status: String, // "upgraded" | "aborted" | "migrated_container"
     pub snapshot_id: Option<String>,
@@ -726,6 +734,96 @@ pub fn run_boot_migration_guard(data_dir: &Path, storage: &CmsStorage) -> Result
     Ok(Some(msg))
 }
 
+pub fn pending_upgrade_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("upgrades").join("pending.json")
+}
+
+pub fn read_pending_upgrade(data_dir: &Path) -> Option<PendingUpgrade> {
+    let raw = fs::read_to_string(pending_upgrade_path(data_dir)).ok()?;
+    serde_json::from_str::<PendingUpgrade>(&raw).ok()
+}
+
+pub fn is_upgrade_already_activated(active_version: &str, target_version: &str) -> bool {
+    let clean_a = active_version.trim().trim_start_matches(['v', 'V']);
+    let clean_t = target_version.trim().trim_start_matches(['v', 'V']);
+    if !clean_a.is_empty() && clean_a.eq_ignore_ascii_case(clean_t) {
+        return true;
+    }
+    match (parse_semver(clean_a), parse_semver(clean_t)) {
+        (Some(a), Some(t)) => a >= t,
+        _ => false,
+    }
+}
+
+pub fn active_pending_upgrade(data_dir: &Path) -> Option<PendingUpgrade> {
+    let pending = read_pending_upgrade(data_dir)?;
+    if is_upgrade_already_activated(CURRENT_CMS_VERSION, &pending.to_version) {
+        None
+    } else {
+        Some(pending)
+    }
+}
+
+/// Clears `pending.json` once the running version has reached/exceeded `pending.to_version`
+/// and prunes obsolete staged binaries under `data/upgrades/staging/` while keeping
+/// rollback snapshots under `data/upgrades/snapshots/` intact.
+pub fn cleanup_activated_upgrade_for_version(
+    data_dir: &Path,
+    active_version: &str,
+) -> Option<String> {
+    let mut cleared_pending: Option<String> = None;
+    let mut keep_staged_name: Option<String> = None;
+    let pending_path = pending_upgrade_path(data_dir);
+    if pending_path.exists() {
+        if let Some(pending) = read_pending_upgrade(data_dir) {
+            if is_upgrade_already_activated(active_version, &pending.to_version) {
+                if fs::remove_file(&pending_path).is_ok() {
+                    cleared_pending = Some(pending.to_version);
+                }
+            } else {
+                keep_staged_name = Some(format!(
+                    "zeeml-cms-v{}",
+                    pending.to_version.trim().trim_start_matches(['v', 'V'])
+                ));
+            }
+        }
+    }
+
+    let mut pruned_staged = 0usize;
+    let staging_dir = data_dir.join("upgrades").join("staging");
+    if let Ok(entries) = fs::read_dir(&staging_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let file_name = ent.file_name();
+            let file_name_str = file_name.to_string_lossy();
+            if keep_staged_name.as_deref() == Some(file_name_str.as_ref()) {
+                continue;
+            }
+            if fs::remove_file(&p).is_ok() {
+                pruned_staged += 1;
+            }
+        }
+    }
+
+    match (cleared_pending, pruned_staged) {
+        (Some(ver), 0) => Some(format!(
+            "Upgrade v{ver} activated: cleared pending.json."
+        )),
+        (Some(ver), n) => Some(format!(
+            "Upgrade v{ver} activated: cleared pending.json and pruned {n} staged binary file(s)."
+        )),
+        (None, n) if n > 0 => Some(format!("Pruned {n} old staged binary file(s).")),
+        _ => None,
+    }
+}
+
+pub fn cleanup_activated_upgrade(data_dir: &Path) -> Option<String> {
+    cleanup_activated_upgrade_for_version(data_dir, CURRENT_CMS_VERSION)
+}
+
 /// Applies accepted conflict fixes, creates an atomic snapshot, and downloads + verifies the target binary if available.
 pub fn apply_upgrade(
     data_dir: &Path,
@@ -737,6 +835,17 @@ pub fn apply_upgrade(
     is_prod: bool,
     download_binary: bool,
 ) -> Result<ApplyUpgradeResult, String> {
+    // 0. Block double-upgrades while a swapped binary is waiting for restart
+    if let Some(pending) = active_pending_upgrade(data_dir) {
+        return Err(format!(
+            "An upgrade to v{} (snapshot '{}') is already installed on disk and waiting for a server restart. Restart ZeeML CMS to activate v{} before applying another upgrade.",
+            pending.to_version, pending.snapshot_id, pending.to_version
+        ));
+    }
+    if pending_upgrade_path(data_dir).exists() {
+        let _ = cleanup_activated_upgrade(data_dir);
+    }
+
     let report = run_preflight_check(storage, release, channel);
     if !report.upgrade_available {
         return Err(format!(
@@ -907,16 +1016,6 @@ pub fn apply_upgrade(
             fs::write(&staged_path, &bytes).map_err(|e| e.to_string())?;
 
             if let Ok(cur_exe) = std::env::current_exe() {
-                let pending = serde_json::json!({
-                    "snapshot_id": snap.id,
-                    "from_version": CURRENT_CMS_VERSION,
-                    "to_version": release.version,
-                    "staged_at": now_epoch_sec()
-                });
-                let _ = fs::write(
-                    data_dir.join("upgrades").join("pending.json"),
-                    pending.to_string(),
-                );
                 #[cfg(windows)]
                 {
                     let old_exe = cur_exe.with_extension("exe.old");
@@ -936,6 +1035,17 @@ pub fn apply_upgrade(
                     let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755));
                     if fs::rename(&staged_path, &cur_exe).is_ok() {
                         binary_swapped = true;
+                    }
+                }
+                if binary_swapped {
+                    let pending = PendingUpgrade {
+                        snapshot_id: snap.id.clone(),
+                        from_version: CURRENT_CMS_VERSION.to_string(),
+                        to_version: release.version.clone(),
+                        staged_at: now_epoch_sec(),
+                    };
+                    if let Ok(pending_json) = serde_json::to_string_pretty(&pending) {
+                        let _ = fs::write(pending_upgrade_path(data_dir), pending_json);
                     }
                 }
             }
@@ -1170,6 +1280,90 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].id, "changelog-brief");
         assert_eq!(restored[0].name, "Changelog Brief");
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pending_upgrade_blocks_double_apply_without_creating_second_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("zeeml_cms_pending_guard_{}", now_epoch_sec()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = CmsStorage::open(&tmp).unwrap();
+
+        fs::create_dir_all(tmp.join("upgrades")).unwrap();
+        let pending = PendingUpgrade {
+            snapshot_id: "snap-1.3.1-test".to_string(),
+            from_version: "1.3.1".to_string(),
+            to_version: "9.9.9".to_string(),
+            staged_at: now_epoch_sec(),
+        };
+        fs::write(
+            pending_upgrade_path(&tmp),
+            serde_json::to_string_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+
+        let active = active_pending_upgrade(&tmp).expect("pending upgrade should be active");
+        assert_eq!(active.to_version, "9.9.9");
+
+        let rel = sample_release("9.9.9");
+        let err = apply_upgrade(&tmp, &store, &rel, "stable", &HashMap::new(), "owner", false, false)
+            .expect_err("double-upgrade while pending.json exists must be rejected");
+        assert!(err.to_lowercase().contains("restart"), "unexpected error: {err}");
+        assert_eq!(list_snapshots(&tmp).len(), 0, "must not create a second snapshot or overwrite .prev");
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_activated_upgrade_removes_pending_and_old_staged_binaries_preserving_snapshots() {
+        let tmp = std::env::temp_dir().join(format!("zeeml_cms_pending_clean_{}", now_epoch_sec()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = CmsStorage::open(&tmp).unwrap();
+
+        // Create a real rollback snapshot that must never be deleted by staging cleanup
+        let snap = create_upgrade_snapshot(&tmp, &store, "1.3.1", "1.3.3", 1, "owner").unwrap();
+        let snap_dir = snapshots_root(&tmp).join(&snap.id);
+        assert!(snap_dir.exists());
+
+        let staging_dir = tmp.join("upgrades").join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let old_staged = staging_dir.join("zeeml-cms-v1.3.1");
+        let cur_staged = staging_dir.join("zeeml-cms-v1.3.3");
+        fs::write(&old_staged, b"old-bin").unwrap();
+        fs::write(&cur_staged, b"new-bin").unwrap();
+
+        let pending = PendingUpgrade {
+            snapshot_id: snap.id.clone(),
+            from_version: "1.3.1".to_string(),
+            to_version: "1.3.3".to_string(),
+            staged_at: now_epoch_sec(),
+        };
+        fs::write(
+            pending_upgrade_path(&tmp),
+            serde_json::to_string_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+
+        // Before activation (running 1.3.2 < pending 1.3.3): keep pending.json and zeeml-cms-v1.3.3, prune old 1.3.1
+        let pre_msg = cleanup_activated_upgrade_for_version(&tmp, "1.3.2").expect("should prune 1.3.1");
+        assert!(pre_msg.contains("1"), "msg: {pre_msg}");
+        assert!(pending_upgrade_path(&tmp).exists(), "pending.json must remain before activation");
+        assert!(cur_staged.exists(), "active pending staged binary must remain before activation");
+        assert!(!old_staged.exists(), "older staged binary should be pruned");
+        assert!(snap_dir.exists(), "snapshot must be preserved");
+
+        // After activation (running 1.3.3 == pending 1.3.3): clear pending.json and remove zeeml-cms-v1.3.3
+        let act_msg = cleanup_activated_upgrade_for_version(&tmp, "1.3.3").expect("should clear activated state");
+        assert!(act_msg.contains("pending.json"), "msg: {act_msg}");
+        assert!(!pending_upgrade_path(&tmp).exists(), "pending.json must be removed after activation");
+        assert!(!cur_staged.exists(), "activated staged binary must be removed after activation");
+        assert!(snap_dir.exists(), "rollback snapshot must remain intact");
+
+        // Second run is a clean no-op
+        assert!(cleanup_activated_upgrade_for_version(&tmp, "1.3.3").is_none());
 
         drop(store);
         let _ = fs::remove_dir_all(&tmp);

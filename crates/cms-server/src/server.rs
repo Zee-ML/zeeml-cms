@@ -71,6 +71,11 @@ fn get_pending_restart_version() -> Option<String> {
         .and_then(|c| c.lock().ok().and_then(|g| g.clone()))
 }
 
+fn effective_pending_restart_version(data_dir: &std::path::Path) -> Option<String> {
+    get_pending_restart_version()
+        .or_else(|| crate::updater::active_pending_upgrade(data_dir).map(|p| p.to_version))
+}
+
 fn get_log_tailer_status() -> Arc<Mutex<LogTailerStatus>> {
     Arc::clone(LOG_TAILER_STATUS.get_or_init(|| Arc::new(Mutex::new(LogTailerStatus::default()))))
 }
@@ -2137,6 +2142,9 @@ fn handle_api(
                 .as_ref()
                 .map(|r| crate::updater::is_newer_version(crate::updater::CURRENT_CMS_VERSION, &r.version))
                 .unwrap_or(false);
+            let pending_disk = crate::updater::active_pending_upgrade(&cfg.data_dir);
+            let pending_restart_version = get_pending_restart_version()
+                .or_else(|| pending_disk.as_ref().map(|p| p.to_version.clone()));
             let payload = json!({
                 "status": "ok",
                 "active_version": crate::updater::CURRENT_CMS_VERSION,
@@ -2148,7 +2156,8 @@ fn handle_api(
                 "check_mode": upg_cfg.check_mode,
                 "last_checked_epoch": upg_cfg.last_checked_epoch,
                 "upgrade_available": upgrade_available,
-                "pending_restart_version": get_pending_restart_version(),
+                "pending_restart_version": pending_restart_version,
+                "pending_upgrade": pending_disk,
                 "latest_release": latest_release,
                 "snapshots": snapshots
             })
@@ -2237,10 +2246,22 @@ fn handle_api(
             let Some(rel) = payload.channels.get(&upg_cfg.channel) else {
                 return write_text(stream, 404, "application/json; charset=utf-8", r#"{"status":"error","error":"Selected channel not present in release manifest"}"#, true, None);
             };
-            let report = crate::updater::run_preflight_check(&storage, rel, &upg_cfg.channel);
+            let mut report = crate::updater::run_preflight_check(&storage, rel, &upg_cfg.channel);
+            if let Some(pending_ver) = effective_pending_restart_version(&cfg.data_dir) {
+                report.can_apply_automatically = false;
+                report.summary = format!(
+                    "Upgrade to v{pending_ver} is already installed on disk and waiting for a server restart. Restart ZeeML CMS to activate v{pending_ver} before applying another upgrade."
+                );
+            }
             write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "report": report }).to_string(), true, None)
         }
         ("POST", "/api/v1/system/upgrades/apply") => {
+            if let Some(pending_ver) = effective_pending_restart_version(&cfg.data_dir) {
+                let err = format!(
+                    "Upgrade to v{pending_ver} is already installed on disk and waiting for a server restart. Restart ZeeML CMS to activate v{pending_ver} before applying another upgrade."
+                );
+                return write_text(stream, 409, "application/json; charset=utf-8", &json!({ "status": "error", "error": err }).to_string(), true, None);
+            }
             let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             let mut decisions: HashMap<String, String> = HashMap::new();
             if let Some(obj) = v.get("decisions").and_then(|d| d.as_object()) {
@@ -2387,6 +2408,7 @@ fn handle_api(
             let snap_id = v.get("snapshot_id").and_then(|s| s.as_str()).unwrap_or("").trim();
             match crate::updater::rollback_to_snapshot(&cfg.data_dir, &storage, snap_id) {
                 Ok(meta) => {
+                    set_pending_restart_version(None);
                     log_audit(&storage, identity, "upgrades.rollback", &meta.id, &format!("Restored v{}", meta.from_version));
                     write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "restored": meta, "message": "Pre-upgrade database snapshot restored. Restart ZeeML CMS to complete rollback." }).to_string(), true, None)
                 }
@@ -4889,5 +4911,44 @@ mod security_tests {
 
         let _ = fs::remove_dir_all(&dev_dir);
         let _ = fs::remove_dir_all(&prod_dir);
+    }
+
+    #[test]
+    fn http_pending_upgrade_blocks_apply_and_reports_pending_status() {
+        let (cfg, storage, dir) = make_temp_test_env(false, vec![]);
+        fs::create_dir_all(dir.join("upgrades")).expect("create upgrades dir");
+        let pending = crate::updater::PendingUpgrade {
+            snapshot_id: "snap-1.3.1-http".to_string(),
+            from_version: "1.3.1".to_string(),
+            to_version: "9.9.9".to_string(),
+            staged_at: 1_700_000_000,
+        };
+        fs::write(
+            crate::updater::pending_upgrade_path(&dir),
+            serde_json::to_string_pretty(&pending).expect("serialize pending"),
+        )
+        .expect("write pending.json");
+
+        let status_resp = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            "GET /api/v1/system/upgrades/status HTTP/1.1\r\nHost: 127.0.0.1:5090\r\n\r\n",
+        );
+        assert!(status_resp.starts_with("HTTP/1.1 200"), "got: {status_resp}");
+        let status_body = status_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let status_json: Value = serde_json::from_str(status_body).expect("status json");
+        assert_eq!(status_json["pending_restart_version"].as_str(), Some("9.9.9"));
+        assert_eq!(status_json["pending_upgrade"]["to_version"].as_str(), Some("9.9.9"));
+
+        let apply_resp = send_raw_http(
+            &cfg,
+            Arc::clone(&storage),
+            "POST /api/v1/system/upgrades/apply HTTP/1.1\r\nHost: 127.0.0.1:5090\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(apply_resp.starts_with("HTTP/1.1 409"), "expected 409 Conflict, got: {apply_resp}");
+        assert!(apply_resp.to_lowercase().contains("restart"), "got: {apply_resp}");
+        assert_eq!(crate::updater::list_snapshots(&dir).len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

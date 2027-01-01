@@ -145,6 +145,9 @@ fn main() {
                     }
                 }
             }
+            if let Some(msg) = updater::cleanup_activated_upgrade(&cfg.data_dir) {
+                println!("[zeeml-cms] {msg}");
+            }
             let restarting = std::env::var("ZEEML_CMS_RESTARTING").as_deref() == Ok("1");
             let max_attempts = if restarting { 50 } else { 1 };
             let mut opened = None;

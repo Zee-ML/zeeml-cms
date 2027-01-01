@@ -2725,7 +2725,7 @@ async function loadUpgradeStatus() {
     return;
   }
   state.upgradeStatus = res;
-  if (res.pending_restart_version) state.pendingRestartVersion = res.pending_restart_version;
+  state.pendingRestartVersion = res.pending_restart_version || null;
   renderUpgrades();
 }
 
@@ -2752,6 +2752,11 @@ function renderUpgrades() {
       restartBanner.classList.add('is-hidden');
     }
   }
+  if ($('upg-preflight-btn')) $('upg-preflight-btn').classList.toggle('is-hidden', Boolean(pendingVer));
+  if (pendingVer) {
+    $('upg-preflight-card')?.classList.add('is-hidden');
+    if ($('upg-apply-btn')) $('upg-apply-btn').disabled = true;
+  }
   if ($('upg-active-meta')) {
     $('upg-active-meta').innerHTML = `
       <div><strong>Engine:</strong> ZeeML CMS v${escapeAttr(st.active_version)}</div>
@@ -2768,7 +2773,14 @@ function renderUpgrades() {
   const badge = $('upg-latest-badge');
   const meta = $('upg-latest-meta');
   const hiList = $('upg-latest-highlights');
-  if (rel) {
+  if (pendingVer) {
+    badge.textContent = `v${pendingVer} Staged · Restart Required`;
+    badge.className = 'zcms-badge zcms-badge-warn';
+    meta.innerHTML = `<strong>v${escapeAttr(pendingVer)}</strong> is already installed on disk and waiting for restart. Click <strong>Restart Server Now</strong> above to activate it before starting another upgrade.`;
+    if (hiList && rel) {
+      hiList.innerHTML = (rel.highlights || []).map((h) => `<li style="cursor:default">• ${escapeAttr(h)}</li>`).join('');
+    }
+  } else if (rel) {
     if (st.upgrade_available) {
       badge.textContent = `v${rel.version} Available${rel.security_release ? ' · Security' : ''}`;
       badge.className = 'zcms-badge zcms-badge-warn';
@@ -2874,7 +2886,7 @@ function renderPreflightReport(report) {
       });
     });
   }
-  if ($('upg-apply-btn')) $('upg-apply-btn').disabled = !report.can_apply_automatically;
+  if ($('upg-apply-btn')) $('upg-apply-btn').disabled = !report.can_apply_automatically || Boolean(state.pendingRestartVersion);
 }
 
 function wireEvents() {

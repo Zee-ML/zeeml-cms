@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "zeeml-cms"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "argon2",
  "ed25519-dalek",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "zeeml-cms-core"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "serde",
  "serde_json",

@@ -2,6 +2,12 @@
 
 All notable changes to ZeeML CMS are documented in this file.
 
+## [1.3.3] - 2027-01-01
+
+### Fixed
+- **Double-upgrade guard while restart is pending:** When `data/upgrades/pending.json` is active (a newer binary is already swapped on disk waiting for restart), `apply_upgrade()` and `POST /api/v1/system/upgrades/apply` (`409 Conflict`) now block starting another upgrade before a second snapshot can overwrite `zeeml-cms.prev` or hit Windows `.exe.old` file locks. `GET /api/v1/system/upgrades/status` reports `pending_upgrade` + `pending_restart_version` from disk, `POST /api/v1/system/upgrades/preflight` disables auto-apply, `rollback` clears in-memory pending state, and the Admin UI hides pre-flight/apply controls while showing **Restart Server Now**. `pending.json` is now written only after a binary swap succeeds.
+- **Automatic cleanup after upgrade activation:** On `zeeml-cms start`, once the running version reaches or exceeds `pending.to_version`, `cleanup_activated_upgrade()` automatically deletes `data/upgrades/pending.json` and prunes obsolete staged binaries under `data/upgrades/staging/` while preserving rollback snapshots under `data/upgrades/snapshots/`.
+
 ## [1.3.2] - 2027-01-01
 
 ### Fixed
