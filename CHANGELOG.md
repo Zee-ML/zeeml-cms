@@ -2,6 +2,14 @@
 
 All notable changes to ZeeML CMS are documented in this file.
 
+## [1.3.2] - 2027-01-01
+
+### Fixed
+- **Open dev mode admin endpoints:** In non-production mode with no admin users and no `ZEEML_CMS_API_TOKEN`, loopback callers (`127.0.0.1` / `::1`) can now read admin endpoints (`/api/v1/system/upgrades/status`, `/api/v1/users`, `/api/v1/tokens`, `/api/v1/ai/status`, etc.) without silent `401` errors. Non-loopback peers and all authenticated/production modes stay fail-closed.
+- **Misleading `v1.1.0` badge on `401`:** Replaced hardcoded `v1.1.0` in `admin_ui/index.html` with `Loading...`, and updated `loadUpgradeStatus()` to display `Authentication Required` (on `401`/`403`) or `Unknown` instead of a stale version.
+- **Upgrade restart & `.exe.old` cleanup:** Added `POST /api/v1/system/restart` (graceful connection drain, port/`redb` lock release, and respawn of the swapped binary with `ZEEML_CMS_RESTARTING=1` retry), a persistent Restart Required banner with **Restart Server Now** in **Settings -> Upgrades & Versions**, `pending_restart_version` tracking, `version` in `/api/v1/health`, and automatic cleanup of leftover `.exe.old` / `.old` files on startup.
+- **CLI `--version` / `--help` & CSP Google Fonts:** Added `--version` / `-V` and `--help` / `-h` flags to `zeeml-cms`, and allowed `https://fonts.googleapis.com` (`style-src`) and `https://fonts.gstatic.com` (`font-src`) in `/admin` CSP so Google Fonts previews load with zero console errors.
+
 ## [1.3.1] - 2026-12-30
 
 ### Fixed

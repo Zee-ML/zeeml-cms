@@ -24,11 +24,31 @@ use zeeml_cms_core::{
 };
 
 fn main() {
+    server::record_launch_exe_path(std::env::current_exe().ok());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("start");
     let cfg = CmsConfig::from_env();
 
     match cmd {
+        "-V" | "--version" | "version" => {
+            println!("zeeml-cms {}", env!("CARGO_PKG_VERSION"));
+        }
+        "-h" | "--help" | "help" => {
+            println!("ZeeML CMS v{} — Dual-Mode Rust CMS", env!("CARGO_PKG_VERSION"));
+            println!("Usage: zeeml-cms [command] [options]");
+            println!();
+            println!("Commands:");
+            println!("  start             Start the HTTP server (default)");
+            println!("  init              Initialize portable redb storage");
+            println!("  check             Validate entries and run Site Health audit");
+            println!("  migrate           Import content from WordPress, Ghost, Markdown, CSV/JSON, or sitemap");
+            println!("  export            Export static HTML/Markdown/feeds/.htaccess bundle");
+            println!("  mcp               Run stdio MCP bridge for AI agents");
+            println!("  keygen-release    Generate an Ed25519 release signing keypair");
+            println!("  sign-manifest     Sign a ReleaseManifestPayload JSON file");
+            println!("  --version, -V     Print version and exit");
+            println!("  --help, -h        Show this help message and exit");
+        }
         "init" => {
             match CmsStorage::open(&cfg.data_dir) {
                 Ok(_) => {
@@ -118,10 +138,35 @@ fn main() {
             }
         }
         "start" => {
-            let store = match CmsStorage::open(&cfg.data_dir) {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    eprintln!("[zeeml-cms] Failed opening storage: {e}");
+            if let Ok(exe) = std::env::current_exe() {
+                for old_path in [exe.with_extension("exe.old"), exe.with_extension("old")] {
+                    if old_path != exe && old_path.exists() {
+                        let _ = std::fs::remove_file(&old_path);
+                    }
+                }
+            }
+            let restarting = std::env::var("ZEEML_CMS_RESTARTING").as_deref() == Ok("1");
+            let max_attempts = if restarting { 50 } else { 1 };
+            let mut opened = None;
+            let mut last_err = String::new();
+            for attempt in 0..max_attempts {
+                match CmsStorage::open(&cfg.data_dir) {
+                    Ok(s) => {
+                        opened = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if attempt + 1 < max_attempts {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
+            }
+            let store = match opened {
+                Some(s) => Arc::new(s),
+                None => {
+                    eprintln!("[zeeml-cms] Failed opening storage: {last_err}");
                     std::process::exit(1);
                 }
             };
@@ -203,7 +248,7 @@ fn main() {
             }
         }
         other => {
-            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|migrate|export|mcp|keygen-release|sign-manifest]");
+            eprintln!("Unknown command '{other}'. Usage: zeeml-cms [init|start|check|migrate|export|mcp|keygen-release|sign-manifest|--version|--help]");
             std::process::exit(2);
         }
     }

@@ -47,7 +47,29 @@ impl Drop for ActiveConnGuard {
 }
 
 static PROXY_TRUST_WARNING: AtomicBool = AtomicBool::new(false);
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LAUNCH_EXE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static PENDING_RESTART_VERSION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LOG_TAILER_STATUS: OnceLock<Arc<Mutex<LogTailerStatus>>> = OnceLock::new();
+
+pub fn record_launch_exe_path(path: Option<std::path::PathBuf>) {
+    if let Some(p) = path {
+        let _ = LAUNCH_EXE_PATH.set(p);
+    }
+}
+
+fn set_pending_restart_version(ver: Option<String>) {
+    let cell = PENDING_RESTART_VERSION.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = ver;
+    }
+}
+
+fn get_pending_restart_version() -> Option<String> {
+    PENDING_RESTART_VERSION
+        .get()
+        .and_then(|c| c.lock().ok().and_then(|g| g.clone()))
+}
 
 fn get_log_tailer_status() -> Arc<Mutex<LogTailerStatus>> {
     Arc::clone(LOG_TAILER_STATUS.get_or_init(|| Arc::new(Mutex::new(LogTailerStatus::default()))))
@@ -80,8 +102,26 @@ pub(crate) fn current_crawler_diagnostics(cfg: &CmsConfig) -> CrawlerDiagnostics
 
 pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&addr)
-        .map_err(|e| format!("Failed binding {addr} (strict port binding): {e}"))?;
+    let restarting = std::env::var("ZEEML_CMS_RESTARTING").as_deref() == Ok("1");
+    let max_bind_attempts = if restarting { 50 } else { 1 };
+    let mut bound = None;
+    let mut last_bind_err = String::new();
+    for attempt in 0..max_bind_attempts {
+        match TcpListener::bind(&addr) {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(e) => {
+                last_bind_err = e.to_string();
+                if attempt + 1 < max_bind_attempts {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    let listener = bound
+        .ok_or_else(|| format!("Failed binding {addr} (strict port binding): {last_bind_err}"))?;
     let active_conns = Arc::new(AtomicUsize::new(0));
 
     // Load cached official bot IP ranges into memory before serving traffic
@@ -166,7 +206,13 @@ pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String
     println!("====================================================");
 
     for incoming in listener.incoming() {
+        if RESTART_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
         if let Ok(mut stream) = incoming {
+            if RESTART_REQUESTED.load(Ordering::SeqCst) {
+                break;
+            }
             let cur = active_conns.fetch_add(1, Ordering::SeqCst);
             if cur >= cfg.max_concurrent_conns {
                 active_conns.fetch_sub(1, Ordering::SeqCst);
@@ -188,6 +234,39 @@ pub fn run_server(cfg: CmsConfig, storage: Arc<CmsStorage>) -> Result<(), String
                 let _ = handle_connection(stream, &cfg_clone, store_clone);
             });
         }
+    }
+    if RESTART_REQUESTED.load(Ordering::SeqCst) {
+        // Drain active HTTP connections briefly before releasing port & redb lock
+        for _ in 0..30 {
+            if active_conns.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(listener);
+        let raw_exe = LAUNCH_EXE_PATH
+            .get()
+            .cloned()
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| "Unable to determine executable path for restart".to_string())?;
+        let exe_str = raw_exe.to_string_lossy();
+        let cleaned = exe_str
+            .strip_suffix(" (deleted)")
+            .unwrap_or(&exe_str);
+        let target_exe = if let Some(s) = cleaned.strip_suffix(".exe.old") {
+            std::path::PathBuf::from(format!("{s}.exe"))
+        } else if let Some(s) = cleaned.strip_suffix(".old") {
+            std::path::PathBuf::from(s)
+        } else {
+            std::path::PathBuf::from(cleaned)
+        };
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        std::process::Command::new(&target_exe)
+            .args(&args)
+            .env("ZEEML_CMS_RESTARTING", "1")
+            .spawn()
+            .map_err(|e| format!("Failed spawning restarted binary '{}': {e}", target_exe.display()))?;
+        std::process::exit(0);
     }
     Ok(())
 }
@@ -894,7 +973,7 @@ pub(crate) fn handle_connection(
     // 1. Admin UI routes (Guardrail #1 & #7: always noindex, nofollow)
     if method == "GET" && (path == "/admin" || path == "/admin/") {
         let html = load_admin_asset(cfg, "index.html", EMBED_ADMIN_HTML);
-        let admin_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n";
+        let admin_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n";
         return write_bytes_with_headers(
             &mut stream,
             200,
@@ -1251,14 +1330,17 @@ pub(crate) fn handle_connection(
                     }
                 }
                 AuthIdentity::Anonymous => {
+                    let is_loopback_peer = socket_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
                     if needs_auth && auth_enforced {
                         let payload = json!({ "status": "error", "error": "Unauthorized: sign in or provide a valid Bearer API token" }).to_string();
                         return write_text(&mut stream, 401, "application/json; charset=utf-8", &payload, true, None);
                     }
-                    let policy = storage.get_public_api_policy().unwrap_or_default();
-                    if !public_policy_allows_anonymous(&policy, method, path) {
-                        let payload = json!({ "status": "error", "error": "Unauthorized: public anonymous access to this endpoint is disabled by Public API Permissions policy" }).to_string();
-                        return write_text(&mut stream, 401, "application/json; charset=utf-8", &payload, true, None);
+                    if auth_enforced || !is_loopback_peer {
+                        let policy = storage.get_public_api_policy().unwrap_or_default();
+                        if !public_policy_allows_anonymous(&policy, method, path) {
+                            let payload = json!({ "status": "error", "error": "Unauthorized: public anonymous access to this endpoint is disabled by Public API Permissions policy" }).to_string();
+                            return write_text(&mut stream, 401, "application/json; charset=utf-8", &payload, true, None);
+                        }
                     }
                 }
             }
@@ -2066,6 +2148,7 @@ fn handle_api(
                 "check_mode": upg_cfg.check_mode,
                 "last_checked_epoch": upg_cfg.last_checked_epoch,
                 "upgrade_available": upgrade_available,
+                "pending_restart_version": get_pending_restart_version(),
                 "latest_release": latest_release,
                 "snapshots": snapshots
             })
@@ -2189,11 +2272,47 @@ fn handle_api(
             };
             match crate::updater::apply_upgrade(&cfg.data_dir, &storage, rel, &upg_cfg.channel, &decisions, &actor, cfg.is_prod, true) {
                 Ok(res) => {
+                    if res.binary_swapped {
+                        set_pending_restart_version(Some(rel.version.clone()));
+                    }
                     log_audit(&storage, identity, "upgrades.apply", &rel.version, &res.status);
                     write_text(stream, 200, "application/json; charset=utf-8", &json!({ "status": "ok", "result": res }).to_string(), true, None)
                 }
                 Err(e) => write_text(stream, 400, "application/json; charset=utf-8", &json!({ "status": "error", "error": e }).to_string(), true, None),
             }
+        }
+        ("POST", "/api/v1/system/restart") => {
+            if crate::updater::detect_runtime_mode() == "container" {
+                let payload = json!({
+                    "status": "ok",
+                    "restarting": false,
+                    "container_mode": true,
+                    "message": "Container mode detected. Run `docker restart zeeml-cms` (or pull the new image and restart) to activate updates."
+                })
+                .to_string();
+                return write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None);
+            }
+            log_audit(&storage, identity, "system.restart", crate::updater::CURRENT_CMS_VERSION, "scheduled");
+            let payload = json!({
+                "status": "ok",
+                "restarting": true,
+                "message": "Restarting ZeeML CMS to activate the updated binary..."
+            })
+            .to_string();
+            let res = write_text(stream, 200, "application/json; charset=utf-8", &payload, true, None);
+            RESTART_REQUESTED.store(true, Ordering::SeqCst);
+            let wake_host = if cfg.host == "0.0.0.0" {
+                "127.0.0.1"
+            } else if cfg.host == "::" || cfg.host == "[::]" {
+                "::1"
+            } else {
+                cfg.host.as_str()
+            };
+            let wake_addr = format!("{wake_host}:{}", cfg.port);
+            if let Ok(sock_addr) = wake_addr.parse() {
+                let _ = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(200));
+            }
+            res
         }
         ("POST", "/api/v1/migrate/preview") => {
             match serde_json::from_slice::<crate::migrate::runner::MigrationRequest>(body) {
@@ -2363,6 +2482,7 @@ fn handle_api(
             let payload = json!({
                 "status": "ok",
                 "engine": "zeeml-cms-rust",
+                "version": crate::updater::CURRENT_CMS_VERSION,
                 "mode": "dual_ssr_headless",
                 "env_mode": if cfg.is_prod { "production" } else { "development" },
                 "entries": entries_count,
@@ -4708,5 +4828,66 @@ mod security_tests {
         assert!(subs.iter().any(|s| s.name == "Ada Lovelace" && s.email == "ada@example.com"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_open_dev_mode_allows_loopback_admin_gets_and_csp_allows_google_fonts() {
+        // 1. Open dev mode (is_prod = false, 0 admins, no api_token) allows loopback admin GETs
+        let (dev_cfg, dev_storage, dev_dir) = make_temp_test_env(false, vec![]);
+        for ep in [
+            "/api/v1/system/upgrades/status",
+            "/api/v1/users",
+            "/api/v1/tokens",
+            "/api/v1/ai/status",
+        ] {
+            let req = format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1:5090\r\n\r\n");
+            let resp = send_raw_http(&dev_cfg, Arc::clone(&dev_storage), &req);
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 in open dev mode for {ep}, got: {resp}"
+            );
+        }
+        let health_resp = send_raw_http(
+            &dev_cfg,
+            Arc::clone(&dev_storage),
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:5090\r\n\r\n",
+        );
+        assert!(health_resp.contains(concat!(r#""version":""#, env!("CARGO_PKG_VERSION"), r#"""#)));
+
+        // 2. /admin CSP allows Google Fonts & removes hardcoded v1.1.0 badge
+        let admin_resp = send_raw_http(
+            &dev_cfg,
+            Arc::clone(&dev_storage),
+            "GET /admin HTTP/1.1\r\nHost: 127.0.0.1:5090\r\n\r\n",
+        );
+        assert!(admin_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(admin_resp.contains("style-src 'self' 'unsafe-inline' https://fonts.googleapis.com"));
+        assert!(admin_resp.contains("font-src 'self' data: https://fonts.gstatic.com"));
+        assert!(admin_resp.contains("script-src 'self' 'wasm-unsafe-eval'"));
+        assert!(admin_resp.contains("X-Frame-Options: DENY"));
+        assert!(!admin_resp.contains(">v1.1.0<"));
+
+        // 3. Once an admin exists (even in dev mode), anonymous admin GET fails closed with 401
+        dev_storage
+            .create_first_admin("Owner", "owner@zeeml.test", "OwnerPass123!")
+            .expect("create owner");
+        let locked_resp = send_raw_http(
+            &dev_cfg,
+            Arc::clone(&dev_storage),
+            "GET /api/v1/system/upgrades/status HTTP/1.1\r\nHost: 127.0.0.1:5090\r\n\r\n",
+        );
+        assert!(locked_resp.starts_with("HTTP/1.1 401"), "got: {locked_resp}");
+
+        // 4. Production mode with 0 admins also fails closed with 401
+        let (prod_cfg, prod_storage, prod_dir) = make_temp_test_env(true, vec![]);
+        let prod_resp = send_raw_http(
+            &prod_cfg,
+            Arc::clone(&prod_storage),
+            "GET /api/v1/system/upgrades/status HTTP/1.1\r\nHost: cms.example.com\r\n\r\n",
+        );
+        assert!(prod_resp.starts_with("HTTP/1.1 401"), "got: {prod_resp}");
+
+        let _ = fs::remove_dir_all(&dev_dir);
+        let _ = fs::remove_dir_all(&prod_dir);
     }
 }

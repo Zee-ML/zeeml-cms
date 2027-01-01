@@ -2709,17 +2709,49 @@ function navigateTo(tabId) {
 async function loadUpgradeStatus() {
   const res = await apiJson('/api/v1/system/upgrades/status');
   if (res.status !== 'ok') {
-    if ($('upg-active-meta')) $('upg-active-meta').textContent = res.error || 'Super Admin access required to view upgrade controls.';
+    const errText = String(res.error || '');
+    const isAuth = /unauthorized|forbidden|sign in/i.test(errText);
+    const badge = $('upg-active-badge');
+    if (badge) {
+      badge.textContent = isAuth ? 'Authentication Required' : 'Unknown';
+      badge.className = 'zcms-badge zcms-badge-warn';
+    }
+    if ($('upg-active-meta')) {
+      const hint = !state.authStatus?.has_admin
+        ? ' Complete Setup Admin first or run in local loopback dev mode.'
+        : ' Sign in as a Super Admin to inspect upgrade controls.';
+      $('upg-active-meta').textContent = (errText || 'Super Admin access required to view upgrade controls.') + (isAuth ? hint : '');
+    }
     return;
   }
   state.upgradeStatus = res;
+  if (res.pending_restart_version) state.pendingRestartVersion = res.pending_restart_version;
   renderUpgrades();
 }
 
 function renderUpgrades() {
   const st = state.upgradeStatus;
   if (!st) return;
-  if ($('upg-active-badge')) $('upg-active-badge').textContent = `v${st.active_version}`;
+  if ($('upg-active-badge')) {
+    $('upg-active-badge').textContent = `v${st.active_version}`;
+    $('upg-active-badge').className = 'zcms-badge zcms-badge-ok';
+  }
+  const pendingVer = st.pending_restart_version || state.pendingRestartVersion || null;
+  const restartBanner = $('upg-restart-banner');
+  if (restartBanner) {
+    if (pendingVer) {
+      restartBanner.classList.remove('is-hidden');
+      const isContainer = st.runtime_mode === 'container';
+      if ($('upg-restart-msg')) {
+        $('upg-restart-msg').textContent = isContainer
+          ? `Binary v${pendingVer} is staged. Pull the new image and run docker restart zeeml-cms to activate it.`
+          : `Binary v${pendingVer} is installed on disk, while the running server is still v${st.active_version}. Restart now to activate it.`;
+      }
+      if ($('upg-restart-btn')) $('upg-restart-btn').classList.toggle('is-hidden', isContainer);
+    } else {
+      restartBanner.classList.add('is-hidden');
+    }
+  }
   if ($('upg-active-meta')) {
     $('upg-active-meta').innerHTML = `
       <div><strong>Engine:</strong> ZeeML CMS v${escapeAttr(st.active_version)}</div>
@@ -4276,12 +4308,59 @@ function wireEvents() {
       setUpgradeAlert(res.result.message, true);
       showToast(res.result.message || `Upgrade status: ${res.result.status}`, res.result.status === 'aborted' ? 'warn' : 'ok');
       $('upg-preflight-card')?.classList.add('is-hidden');
+      if (res.result.binary_swapped || res.result.restart_required) {
+        state.pendingRestartVersion = res.result.to_version || state.pendingRestartVersion || 'latest';
+      }
       await loadUpgradeStatus();
     } else {
       const err = res.error || 'Upgrade could not be applied. Your site was not modified.';
       setUpgradeAlert(err);
       showToast(err, 'error');
     }
+  });
+  $('upg-restart-btn')?.addEventListener('click', async () => {
+    const btn = $('upg-restart-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Restarting...';
+    }
+    const res = await apiJson('/api/v1/system/restart', { method: 'POST' });
+    if (res.status !== 'ok') {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Restart Server Now';
+      }
+      setUpgradeAlert(res.error || 'Could not restart server automatically. Please restart ZeeML CMS manually.');
+      return;
+    }
+    if (!res.restarting) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Restart Server Now';
+      }
+      setUpgradeAlert(res.message || 'Restart ZeeML CMS manually to apply the update.', true);
+      return;
+    }
+    setUpgradeAlert('Restarting server... waiting for the updated binary to come back online.', true);
+    const prevVer = state.upgradeStatus?.active_version || '';
+    for (let i = 0; i < 34; i += 1) {
+      await new Promise((r) => setTimeout(r, 600));
+      try {
+        const health = await fetch('/api/v1/health', { cache: 'no-store' });
+        if (health.ok) {
+          const info = await health.json();
+          if (i >= 2 || (info.version && info.version !== prevVer)) {
+            window.location.reload();
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Restart Server Now';
+    }
+    setUpgradeAlert('Server did not respond within 20 seconds. Refresh this page or check your server logs.');
   });
 
   $('zcms-import-tpl-file').addEventListener('change', () => {

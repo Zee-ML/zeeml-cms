@@ -1372,12 +1372,21 @@
           </div>
         </div>
         <div id="upg-status-alert" class="zcms-alert-box is-hidden" role="alert"></div>
+        <div id="upg-restart-banner" class="zcms-card is-hidden" style="margin-top:.75rem;border-left:4px solid #d97706" role="status">
+          <div class="zcms-row-between" style="flex-wrap:wrap;gap:.75rem">
+            <div>
+              <strong>Restart Required to Activate Update</strong>
+              <p id="upg-restart-msg" class="zcms-muted" style="margin:.2rem 0 0;font-size:13px">An updated binary is installed on disk. Restart the server to activate it.</p>
+            </div>
+            <button type="button" id="upg-restart-btn" class="zcms-btn zcms-btn-primary">Restart Server Now</button>
+          </div>
+        </div>
 
         <div class="zcms-two-col" style="margin-top:1rem">
           <div class="zcms-card">
             <div class="zcms-row-between">
               <h3 style="margin:0">Active Version</h3>
-              <span id="upg-active-badge" class="zcms-badge zcms-badge-ok">v1.1.0</span>
+              <span id="upg-active-badge" class="zcms-badge zcms-badge-subtle">Loading...</span>
             </div>
             <div id="upg-active-meta" class="zcms-muted" style="margin-top:.6rem;font-size:13px;line-height:1.6">Loading system version...</div>
           </div>
